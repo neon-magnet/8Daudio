@@ -52,10 +52,10 @@ function runWorker(job, signal, onProgress) {
       else result = m;
     });
     worker.on('error', reject);
-    worker.on('exit', () => {
+    worker.on('exit', (code, killedBy) => {
       signal.removeEventListener('abort', stop);
       if (result?.stems) resolve(result.stems);
-      else reject(new Error(result?.error ?? '分離処理が途中で終了しました(メモリ不足の可能性があります)'));
+      else reject(new Error(result?.error ?? `分離処理が途中で終了しました (${killedBy ?? code})`));
     });
     worker.send(job);
   });

@@ -1,0 +1,36 @@
+name: diag
+on: push
+jobs:
+  d:
+    strategy:
+      fail-fast: false
+      matrix: { os: [macos-15, macos-14] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm ci && node node_modules/electron/install.js
+      - run: |
+          set +e
+          sysctl hw.memsize hw.ncpu hw.pagesize machdep.cpu.brand_string
+          export M=$PWD/m.onnx
+          curl -sSLo $M https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/Kim_Vocal_2.onnx
+          E=$(node -p "require('electron')")
+          for o in '{"enableMemPattern":false}' '{"enableMemPattern":false,"enableCpuMemArena":false}' '{"enableMemPattern":false,"enableCpuMemArena":false,"graphOptimizationLevel":"basic"}' '{"enableMemPattern":false,"enableCpuMemArena":false,"intraOpNumThreads":1}'; do
+            echo "=== electron $o"; ELECTRON_RUN_AS_NODE=1 "$E" diag/run.cjs "$o" 2>&1 | tail -15; echo "exit ${PIPESTATUS[0]}"
+            echo "=== node $o"; node diag/run.cjs "$o" 2>&1 | tail -6; echo "exit ${PIPESTATUS[0]}"
+          done
+          sleep 8
+          for f in $(ls -t ~/Library/Logs/DiagnosticReports/*.ips | head -2 | tr ' ' '?'); do echo "=== $f"; python3 - "$f" <<'P'
+          import json,sys
+          t=open(sys.argv[1]).read().split('\n',1)[1];d=json.loads(t)
+          print(d.get('exception'),d.get('termination'),d.get('asi'))
+          im=d['usedImages']
+          for th in d['threads']:
+              if th.get('triggered'):
+                  for f in th['frames'][:28]: print(im[f['imageIndex']].get('name'),f.get('symbol'),f['imageOffset'])
+          P
+          done
+          true
