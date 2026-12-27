@@ -9,7 +9,13 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: apple-silicon, os: macos-15, app: dist/mac-arm64 }
+          - { name: intel, os: macos-15-intel, app: dist/mac }
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -23,15 +29,15 @@ jobs:
       - name: ビルドしたアプリを実際に操作して確認
         run: npm run test:e2e
         env:
-          APP: dist/mac-arm64/8D Studio.app/Contents/MacOS/8D Studio
+          APP: ${{ matrix.app }}/8D Studio.app/Contents/MacOS/8D Studio
           SHOTS: shots
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: screenshots
+          name: screenshots-${{ matrix.name }}
           path: shots
       - uses: actions/upload-artifact@v4
         with:
-          name: 8D-Studio-mac
+          name: 8D-Studio-${{ matrix.name }}
           path: dist/*.dmg
           if-no-files-found: error

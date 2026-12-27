@@ -26,13 +26,13 @@
 
 ## インストール
 
-GitHub の Actions タブで最新の「Mac アプリのビルド」を開き、`8D-Studio-mac` をダウンロードします(Apple シリコン用)。
+GitHub の Actions タブで最新の「Mac アプリのビルド」を開き、Apple シリコン(M1 以降)なら `8D-Studio-apple-silicon`、Intel Mac なら `8D-Studio-intel` をダウンロードします。
 
 Apple の開発者署名がないため、初回は macOS に止められます。一度開こうとしたあと、「システム設定 > プライバシーとセキュリティ」で「このまま開く」を押してください。
 
 ## 開発
 
-Node.js 22 以降が必要です。Intel Mac では、この手順で自分の Mac 用にビルドできます。
+Node.js 22 以降が必要です。
 
 ```sh
 npm install
