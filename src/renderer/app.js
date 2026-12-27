@@ -577,6 +577,7 @@ const separateTrack = (fourStems) => {
   const track = currentTrack();
   const { buffer } = media.get(track.path);
   engine.pause();
+  firstProgress = null;
   return withBusy('準備しています…', async () => {
     const left = buffer.getChannelData(0);
     const right = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : left;
@@ -598,9 +599,19 @@ const separateTrack = (fourStems) => {
 };
 $('sep2').addEventListener('click', () => separateTrack(false));
 $('sep4').addEventListener('click', () => separateTrack(true));
+let firstProgress = null; // 残り時間の計算用。モデル読み込みを含む最初の1回は計測に入れない
+const remaining = (value) => {
+  if (!firstProgress || value < firstProgress.value) {
+    firstProgress = { value, at: performance.now() };
+    return '';
+  }
+  if (value <= firstProgress.value) return '';
+  const sec = ((performance.now() - firstProgress.at) / 1000) * ((1 - value) / (value - firstProgress.value));
+  return sec < 60 ? '(残り1分未満)' : `(残り約${Math.ceil(sec / 60)}分)`;
+};
 api.onSeparationProgress(({ stage, value }) => {
   $('busyText').textContent = stage === 'download'
-    ? '分離モデルをダウンロードしています(初回のみ、約67MB)' : `声と楽器を分けています… ${Math.round(value * 100)}%`;
+    ? '分離モデルをダウンロードしています(初回のみ、約67MB)' : `声と楽器を分けています… ${Math.round(value * 100)}% ${remaining(value)}`;
   $('busyBar').value = value;
 });
 

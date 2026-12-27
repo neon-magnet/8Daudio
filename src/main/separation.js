@@ -49,7 +49,10 @@ function runWorker(job, signal, onProgress) {
     let result = null;
     worker.on('message', (m) => {
       if (m.progress) onProgress(m.progress);
-      else result = m;
+      else {
+        result = m;
+        stop();
+      }
     });
     worker.on('error', reject);
     worker.on('exit', (code, killedBy) => {
