@@ -1,0 +1,45 @@
+{
+  "name": "eightd-studio",
+  "productName": "8D Studio",
+  "version": "0.1.0",
+  "description": "音声ごとに左右の位置と動きを編集できる8Dオーディオ作成アプリ",
+  "author": "neon-magnet",
+  "private": true,
+  "type": "module",
+  "main": "src/main/main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/*.test.js",
+    "test:e2e": "node test/e2e.js",
+    "dist": "electron-builder --mac --publish never"
+  },
+  "build": {
+    "appId": "io.github.neon-magnet.eightd-studio",
+    "files": [
+      "src/**/*"
+    ],
+    "asarUnpack": [
+      "node_modules/onnxruntime-node/**"
+    ],
+    "mac": {
+      "category": "public.app-category.music",
+      "target": [
+        "dmg"
+      ],
+      "identity": "-",
+      "hardenedRuntime": false,
+      "files": [
+        "!node_modules/onnxruntime-node/bin/napi-v6/{linux,win32}/**"
+      ],
+      "artifactName": "8D-Studio-${version}-${arch}.${ext}"
+    }
+  },
+  "dependencies": {
+    "onnxruntime-node": "^1.22.0"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
+    "playwright-core": "^1.66.1"
+  }
+}
