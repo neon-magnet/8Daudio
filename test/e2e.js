@@ -132,6 +132,7 @@ const add = async (file) => {
   await idle();
 };
 const openBox = (selector) => page.evaluate((s) => { document.querySelector(s).closest('details').open = true; }, selector);
+const position = async () => parseFloat((await page.textContent('#time')).split(':')[1]);
 const seconds = async () => (await page.textContent('#time')).split(' / ')[1].split(':').reduce((m, s) => m * 60 + +s, 0);
 const near = (a, b, e) => assert.ok(Math.abs(a - b) <= e, `${a} ≠ ${b}`);
 let L;
@@ -253,11 +254,13 @@ try {
   await page.waitForFunction(() => parseFloat(document.querySelector('#time').textContent.split(':')[1]) > 0.3);
   await page.mouse.move(...at(-90));
   await page.mouse.down();
+  const pressed = await position();
   await page.waitForTimeout(1200);
   await shot('6-record');
   await page.mouse.move(...at(90));
   await page.waitForTimeout(1200);
   await page.mouse.up();
+  const released = await position();
   await page.click('#record');
   await page.waitForFunction(() => document.querySelector('#segmentTitle').textContent.includes('手描き'));
   await nextSave(path.join(dir, '手描き.8daudio'));
@@ -267,7 +270,9 @@ try {
   const hand = drawn.find((x) => x.mode === 'path');
   near(hand.path[0].angle, -90, 3);
   near(hand.path.at(-1).angle, 90, 3);
-  assert.ok(hand.path.at(-1).t > 2 && drawn.length >= 2);
+  near(hand.start, pressed, 0.4);
+  near(hand.start + hand.path.at(-1).t, released, 0.4);
+  assert.ok(hand.path.at(-1).t > 0.5 && drawn.length >= 2);
   step('動きの手描き');
 
   await openBox('#cutSegment');

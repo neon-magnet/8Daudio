@@ -412,7 +412,12 @@ $('radar').addEventListener('pointerdown', (e) => {
   if (!track) return;
   if (recordMode && engine.playing) {
     beginRecording(track, radarPoint(e));
-    drag($('radar'), e, { move: (m) => { if (recording) recording.pointer = radarPoint(m); }, end: finishRecording });
+    drag($('radar'), e, { move: (m) => {
+      if (!recording) return;
+      addPoint(engine.now()); // 動く直前までの位置
+      recording.pointer = radarPoint(m);
+      recordPoint(engine.now() + 0.001);
+    }, end: finishRecording });
     return;
   }
   const index = segmentUnderPlayhead(track);
@@ -442,12 +447,17 @@ function beginRecording(track, pointer) {
   recording = { track, from: from < 0.1 ? 0 : from, points: [], pointer };
 }
 
-/** 画面を描くたびに、指の位置を記録して音にもすぐ反映する。 */
+function addPoint(now) {
+  const { track, from, points, pointer } = recording;
+  const t = Math.max(0, Math.min(now - track.offset, trackLength(track)) - from);
+  if (!points.length || t > points.at(-1).t) points.push({ t, ...pointer });
+}
+
+/** 指の位置を記録して音にもすぐ反映する。画面を描くたびと、指が動くたびに呼ぶ。 */
 function recordPoint(now) {
   if (!recording) return;
-  const { track, from, points, pointer } = recording;
-  const t = Math.max(0, now - track.offset - from);
-  if (!points.length || t > points.at(-1).t) points.push({ t, ...pointer });
+  const { track, pointer } = recording;
+  addPoint(now);
   engine.live = { id: track.id, position: { ...pointer } };
   engine.update(tracks);
   if (now >= trackEnd(track)) finishRecording();
@@ -455,6 +465,7 @@ function recordPoint(now) {
 
 function finishRecording() {
   if (!recording) return;
+  addPoint(engine.now()); // 描画が遅くても、離した瞬間まで残す
   const { track, from, points } = recording;
   recording = null;
   engine.live = null;
