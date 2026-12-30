@@ -1,4 +1,4 @@
-import { clipsLength, fadeGain, positionAt, sourceTime } from '../shared/motion.js';
+import { clipsLength, fadeGain, isOpen, positionAt, sourceTime } from '../shared/motion.js';
 
 const LEFT = [74, 168, 255];
 const CENTER = [201, 206, 217];
@@ -146,7 +146,7 @@ export function drawLane(canvas, track, media, view, selectedSegment, { mix, tot
   const position = { segments: track.segments, clips: track.clips, tempo };
   for (let x = Math.max(0, Math.floor(x0)); x < Math.min(w, x1); x++) {
     const t = Math.max(0, (x - x0) / view.pps);
-    const peak = levelAt(media, track.clips, t, 1 / view.pps) * fadeGain(mix, total, t + track.offset);
+    const peak = !isOpen(track, t) ? 0 : levelAt(media, track.clips, t, 1 / view.pps) * fadeGain(mix, total, t + track.offset);
     const p = positionAt(position, t);
     g.globalAlpha = p.segment.muted ? 0.2 : 1;
     g.fillStyle = positionColor(p);

@@ -1,5 +1,5 @@
 // ヘッドホン用の立体音響処理。左右の音量差・到達時間差・頭の影・後方のこもりを合成する。
-import { positionAt } from './motion.js';
+import { isOpen, positionAt } from './motion.js';
 
 const HEAD_RADIUS = 0.0875;
 const SPEED_OF_SOUND = 343;
@@ -101,7 +101,7 @@ export class TrackSpatializer {
     const { angle, distance, elevation } = live ? { ...position, ...live } : position; // live は手描き中の位置
     const side = Math.abs(Math.sin((angle * Math.PI) / 180) * Math.cos((elevation * Math.PI) / 180));
     // L/R 2音源の等パワー合成で元の音量に揃えるための 1/√2
-    const gain = audible && !seg.muted ? volume * Math.SQRT1_2 : 0;
+    const gain = audible && !seg.muted && isOpen(this.config, t) ? volume * Math.SQRT1_2 : 0;
     // 真横では広がりを狭める。広げたままだと「左だけ」に固定しても右へ漏れてしまう
     const spread = (width / 2) * (1 - separation * side);
     dryL.fill(0);

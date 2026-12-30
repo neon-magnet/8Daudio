@@ -1,6 +1,6 @@
 import {
-  clipsLength, cutClips, cutSegments, DEFAULT_MOTION, detectPhrases, leadIn, normalizeAngle, overwriteSegments, positionAt,
-  removeSegment, segmentIndexAt, simplifyPath, speakerAngles, splitSegments, untilt,
+  clipsLength, closeGate, cutClips, cutSegments, DEFAULT_MOTION, detectPhrases, gateAt, isOpen, leadIn, normalizeAngle, openGate, overwriteSegments, positionAt,
+  removeSegment, segmentIndexAt, simplifyPath, sourceTime, speakerAngles, splitSegments, untilt,
 } from '../shared/motion.js';
 import { detectTempo } from '../shared/tempo.js';
 import { encodeWav } from '../shared/wav.js';
@@ -39,7 +39,8 @@ function newTrack(path, name, motion = {}, extra = {}) {
     id, name, path, offset: 0, volume: 1, mute: false, solo: false,
     separation: 0.8, width: 40, reverb: 0.25,
     group: id, // 同じ曲から分けたトラックは同じ値になり、テンポを共有する
-    clips: null, tempo: null, speakers: null, // speakers は人ごとの角度
+    clips: null, tempo: null,
+    talk: null, speaker: null, gate: null, // 人ごとに分けたトラック: 元のトラックの id、何人目か、その人の声の範囲
     segments: [{ ...DEFAULT_MOTION, start: 0, ...motion }],
     ...extra,
   };
@@ -230,7 +231,7 @@ function refreshInspector() {
   $('detectTempo').textContent = track.tempo ? 'テンポを検出し直す' : 'テンポを検出';
   if (track.tempo && document.activeElement !== $('bpm')) $('bpm').value = track.tempo.bpm;
   $('deletePreset').disabled = !listPresets().find((p) => p.name === $('preset').value)?.own;
-  refreshSpeakers(track, seg);
+  refreshSpeakers(track);
   const loaded = media.has(track.path);
   for (const id of ['sep2', 'sep4', 'phrases', 'split', 'record', 'detectTempo', 'sync', 'trimStart', 'trimEnd', 'findSpeakers']) $(id).disabled = !loaded;
 }
@@ -271,6 +272,7 @@ function frame() {
   head.style.transform = `translateX(${$('ruler').offsetLeft + x}px)`;
 
   recordPoint(now);
+  markSpeaker(now);
 
   const solo = tracks.some((t) => t.solo);
   let path = null;
@@ -284,7 +286,7 @@ function frame() {
     if (isSelected) path = drawing ? recording.points : seg.mode === 'path' ? seg.path : null;
     return {
       ...place, number: i + 1, selected: isSelected, recording: drawing,
-      silent: seg.muted || (solo ? !t.solo : t.mute) || now >= trackEnd(t),
+      silent: seg.muted || !isOpen(t, local) || (solo ? !t.solo : t.mute) || now >= trackEnd(t),
     };
   }), path);
   requestAnimationFrame(frame);
@@ -568,10 +570,13 @@ $('glideAll').addEventListener('click', () => {
 $('phrases').addEventListener('click', async () => {
   const track = currentTrack();
   const { buffer } = media.get(track.path);
-  const starts = detectPhrases(await flatten(buffer, track.clips, buffer.numberOfChannels, buffer.sampleRate), buffer.sampleRate);
+  const starts = detectPhrases(
+    (await flatten(buffer, track.clips, buffer.numberOfChannels, buffer.sampleRate))
+      .map((ch) => (track.gate ? ch.map((v, i) => (isOpen(track, i / buffer.sampleRate) ? v : 0)) : ch)),
+    buffer.sampleRate,
+  );
   if (starts.length < 2) return toast('無音の区切りが見つかりませんでした。曲の場合は、先にボーカルを分けてからお試しください');
   const base = fixedBase(track);
-  track.speakers = null;
   track.segments = starts.map((s, i) => ({ ...base, start: i ? s : 0, angle: i % 2 ? 90 : -90 }));
   selected.segment = 0;
   commit();
@@ -581,7 +586,6 @@ $('alternate').addEventListener('click', () => {
   // 分離元など消音中のトラックは数えない
   const active = tracks.filter((t) => !t.mute);
   (active.length > 1 ? active : tracks).forEach((t, i) => {
-    t.speakers = null;
     t.segments = [{ ...fixedBase(t), start: 0, angle: i % 2 ? 90 : -90 }];
   });
   commit();
@@ -722,59 +726,96 @@ $('cutSegment').addEventListener('click', () => {
 
 // ───────── 話している人 ─────────
 
-function refreshSpeakers(track, seg) {
-  const list = track.speakers;
-  $('speakerEdit').hidden = !list;
-  if (!list) return;
-  if ($('speakers').children.length !== list.length) {
-    $('speakers').replaceChildren(...list.map((_, i) => {
-      const label = document.createElement('label');
-      label.innerHTML = '<span></span><input type="range" min="-180" max="180" step="5"><output></output>';
-      label.firstElementChild.textContent = `${speakerName(i)}さん`;
-      const input = label.querySelector('input');
-      input.addEventListener('input', () => { placeSpeaker(currentTrack(), i, +input.value); refresh(); });
-      input.addEventListener('change', commit);
-      return label;
-    }));
-    $('assign').replaceChildren(...list.map((_, i) => {
-      const button = document.createElement('button');
-      button.textContent = speakerName(i);
-      button.addEventListener('click', () => editSegment({ speaker: i, mode: 'fixed', angle: currentTrack().speakers[i] }));
-      return button;
-    }));
-  }
-  list.forEach((angle, i) => {
-    const label = $('speakers').children[i];
-    label.children[1].value = angle;
-    label.children[2].textContent = describe({ mode: 'fixed', angle, height: 0 });
-    $('assign').children[i].setAttribute('aria-pressed', seg.speaker === i);
-  });
+/** 同じ会話から分けた、人ごとのトラック。 */
+const speakerTracks = (track) => (track?.talk ? tracks.filter((t) => t.talk === track.talk) : []);
+
+function refreshSpeakers(track) {
+  const list = speakerTracks(track);
+  $('speakerEdit').hidden = list.length < 2;
+  const key = list.map((t) => t.id).join();
+  if ($('assign').dataset.key === key) return;
+  $('assign').dataset.key = key;
+  $('assign').replaceChildren(...list.map((t) => {
+    const button = document.createElement('button');
+    button.textContent = `${speakerName(t.speaker)}さん`;
+    button.dataset.id = t.id;
+    button.addEventListener('click', () => assignVoice(t.id));
+    return button;
+  }));
 }
 
-function placeSpeaker(track, i, angle) {
-  track.speakers[i] = angle;
-  for (const s of track.segments) if (s.speaker === i) s.angle = angle;
+/** 再生位置で声が割り当てられている人のボタンを光らせる。 */
+function markSpeaker(now) {
+  if ($('speakerEdit').hidden) return;
+  const track = currentTrack();
+  if (!track) return;
+  const source = sourceTime(track.clips, Math.max(0, now - track.offset));
+  for (const button of $('assign').children) {
+    const t = tracks.find((x) => x.id === button.dataset.id);
+    button.setAttribute('aria-pressed', Boolean(t?.gate && gateAt(t.gate, source)));
+  }
+}
+
+/** 再生位置の声を、別の人のトラックへ移す。 */
+function assignVoice(id) {
+  const track = currentTrack();
+  const local = Math.max(0, engine.now() - track.offset);
+  const source = sourceTime(track.clips, local);
+  const list = speakerTracks(track);
+  const from = list.find((t) => gateAt(t.gate, source));
+  const to = list.find((t) => t.id === id);
+  if (!from) return toast('ここには声がありません。波形で、移したい声をクリックしてください');
+  if (from === to) return;
+  let { start, end } = gateAt(from.gate, source);
+  if (track.segments.length > 1) { // 分割してあれば、選んだ区間の中だけを移す
+    const i = segmentIndexAt(track.segments, local);
+    start = Math.max(start, sourceTime(track.clips, track.segments[i].start));
+    if (track.segments[i + 1]) end = Math.min(end, sourceTime(track.clips, track.segments[i + 1].start));
+  }
+  if (end - start < 0.01) return;
+  from.gate = closeGate(from.gate, start, end);
+  to.gate = openGate(to.gate, start, end);
+  commit();
 }
 
 $('findSpeakers').addEventListener('click', () => {
-  const track = currentTrack();
+  const picked = currentTrack();
+  const talk = picked.talk ?? picked.id;
+  // やり直すときは、元のトラックから分け直して前の結果と入れ替える
+  const track = tracks.find((t) => t.id === talk && media.has(t.path)) ?? picked;
   engine.pause();
   firstProgress = null;
   return withBusy('準備しています…', async () => {
-    const [samples] = await flatten(media.get(track.path).buffer, track.clips, 1, 16000);
+    const { buffer } = media.get(track.path);
+    const [samples] = await flatten(buffer, null, 1, 16000);
     const turns = await api.findSpeakers(samples, +$('speakerCount').value);
     if (!turns) return;
     const count = new Set(turns.map((t) => t.speaker)).size;
     if (count < 2) return toast(count ? '1人分の声しか見つかりませんでした' : '話し声が見つかりませんでした。曲の場合は、先にボーカルを分けてからお試しください');
-    const base = fixedBase(track);
-    const angles = speakerAngles(count);
-    track.speakers = angles;
-    track.segments = turns.map((t, i) => ({ ...t, start: i ? leadIn(turns[i - 1].end, t.start) : 0 }))
-      .filter((t, i) => !i || t.speaker !== turns[i - 1].speaker)
-      .map((t) => ({ ...base, start: t.start, speaker: t.speaker, angle: angles[t.speaker] }));
-    selected = { track: track.id, segment: 0 };
+    // 声と声の間の音も、どちらかの人のトラックに必ず残す
+    const pauses = detectPhrases([samples], 16000);
+    const starts = turns.map((t, i) => (i ? leadIn(turns[i - 1].end, t.start) : 0));
+    const ranges = turns.map((t, i) => ({ speaker: t.speaker, start: starts[i], end: starts[i + 1] ?? buffer.duration + 1 }))
+      // 同じ人が続けて話していても、ひと声ずつ別の人へ移せるように無音で区切る
+      .flatMap((r) => {
+        const cuts = [r.start, ...pauses.filter((t) => t > r.start + 0.2 && t < r.end - 0.2), r.end];
+        return cuts.slice(1).map((end, i) => ({ speaker: r.speaker, start: cuts[i], end }));
+      });
+    const title = track.talk ? track.name.split(' - ').slice(1).join(' - ') || track.name : track.name;
+    const added = speakerAngles(count).map((angle, speaker) => newTrack(track.path, `${speakerName(speaker)}さん - ${title}`, { mode: 'fixed', angle }, {
+      offset: track.offset, volume: track.volume, separation: track.separation, width: track.width, reverb: track.reverb,
+      group: track.group, clips: structuredClone(track.clips), tempo: track.tempo && { ...track.tempo },
+      talk, speaker, gate: ranges.filter((r) => r.speaker === speaker).map(({ start, end }) => ({ start, end })),
+    }));
+    const at = tracks.indexOf(track);
+    tracks = [...tracks.slice(0, at + 1), ...added, ...tracks.slice(at + 1)].filter((t) => added.includes(t) || t.talk !== talk);
+    if (track.id === talk) {
+      track.mute = true; // 二重に鳴らないように
+      track.solo = false;
+    }
+    selected = { track: added[0].id, segment: 0 };
     commit();
-    toast(`${count}人の声に分けました。違うところは、区間を選んで「話している人」で直せます`);
+    toast(`${count}人のトラックに分けました。元のトラックは消音にしてあります`);
   }, () => api.cancelSeparation());
 });
 
@@ -1027,6 +1068,7 @@ const separateTrack = (fourStems) => {
       const [label, motion] = STEMS[kind];
       added.push(newTrack(path, `${label} - ${track.name}`, motion, {
         offset: track.offset, volume: track.volume, group: track.group, clips: structuredClone(track.clips), tempo: track.tempo && { ...track.tempo },
+        gate: structuredClone(track.gate),
       }));
     }
     track.mute = true; // 元の曲と二重に鳴らないように

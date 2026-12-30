@@ -123,7 +123,6 @@ const setSlider = (sel, value) => page.locator(sel).evaluate((el, v) => {
   el.dispatchEvent(new Event('input'));
   el.dispatchEvent(new Event('change'));
 }, value);
-const title = () => page.textContent('#segmentTitle');
 const clear = async () => { while (await page.locator('.track').count()) await page.click('#removeTrack'); };
 const add = async (file) => {
   await nextOpen(file);
@@ -315,16 +314,39 @@ try {
   await setSlider('[data-track=reverb]', 0);
   await openBox('#findSpeakers');
   await page.click('#findSpeakers');
-  await toast('2人の声に分けました', 240000);
+  await toast('2人のトラックに分けました', 240000);
+  const trackNames = () => page.locator('.track input[type=text]').evaluateAll((els) => els.map((e) => e.value));
+  assert.deepEqual(await trackNames(), ['会話', 'Aさん - 会話', 'Bさん - 会話']);
   await shot('8-speakers');
-  [L, R] = readWav(await exportTo('talk.wav'));
-  for (const [i, { who, start, end }] of talk.entries()) {
-    const [near1, far] = who === 0 ? [L, R] : [R, L];
-    assert.ok(rms(near1, start + 0.2, end - 0.2) > 10 * rms(far, start + 0.2, end - 0.2), `${i + 1}番目の声の左右`);
-  }
+  const checkSides = async (name, sides) => {
+    [L, R] = readWav(await exportTo(name));
+    for (const [i, { start, end }] of talk.entries()) {
+      const [loud, quiet] = sides[i] === 0 ? [L, R] : [R, L];
+      assert.ok(rms(loud, start + 0.2, end - 0.2) > 10 * rms(quiet, start + 0.2, end - 0.2), `${name}: ${i + 1}番目の声の左右`);
+    }
+  };
+  await checkSides('talk.wav', talk.map((x) => x.who));
+  // 2番目の声だけを B さんに移す
+  const ruler = await page.locator('#ruler').boundingBox();
+  await page.locator('.track canvas').nth(1).click({ position: { x: ((talk[1].start + talk[1].end) / 2) * ((ruler.width - 24) / (talkLength / RATE)), y: 50 } });
+  await page.waitForSelector('#assign button:nth-child(1)[aria-pressed=true]');
   await page.locator('#assign button').nth(1).click();
-  assert.match(await title(), /B 右/);
-  step('話している人ごとの左右分け');
+  await page.waitForSelector('#assign button:nth-child(2)[aria-pressed=true]');
+  await checkSides('moved.wav', [0, 1, 1, 0, 1]);
+  await page.click('#findSpeakers'); // やり直しても増えない
+  await page.waitForSelector('#busy');
+  await idle();
+  assert.equal((await trackNames()).length, 3);
+  // 項目を一番下までスクロールしても、図は上に見えたまま
+  const radarTop = () => page.evaluate(() => {
+    const side = document.querySelector('#inspector');
+    side.scrollTop = side.scrollHeight;
+    return [side.scrollTop, document.querySelector('#radar').getBoundingClientRect().top - side.getBoundingClientRect().top];
+  });
+  const [scrolled, top] = await radarTop();
+  assert.ok(scrolled > 100 && Math.abs(top) < 1, `図の位置 ${scrolled} ${top}`);
+  await shot('8-scrolled');
+  step('話している人ごとのトラック分けと、図の固定');
 
   const videoFile = path.join(dir, 'movie.mp4');
   await page.evaluate(() => { document.querySelector('#toast').hidden = true; });

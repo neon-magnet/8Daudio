@@ -12,6 +12,7 @@ const configOf = (track, tracks, live) => ({
   segments: track.segments,
   clips: track.clips,
   tempo: track.tempo,
+  gate: track.gate,
   volume: track.volume,
   separation: track.separation,
   width: track.width,

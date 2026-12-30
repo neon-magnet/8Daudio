@@ -1,5 +1,5 @@
 // 音の動きを映した MP4 動画を作る。
-import { clipsLength, fadeGain, positionAt } from '../shared/motion.js';
+import { clipsLength, fadeGain, isOpen, positionAt } from '../shared/motion.js';
 import { ArrayBufferTarget, Muxer } from '../vendor/mp4-muxer.mjs';
 import { drawRoom, formatTime, levelAt, positionColor, project } from './draw.js';
 import { RATE } from './engine.js';
@@ -23,7 +23,7 @@ export function createPainter(canvas, { tracks, media, mix, total, title }) {
     const t = time - track.offset;
     if (t < 0 || t >= clipsLength(track.clips, m.buffer.duration)) return null;
     const p = positionAt(track, t);
-    if (p.segment.muted) return null;
+    if (p.segment.muted || !isOpen(track, t)) return null;
     return { ...p, level: levelAt(m, track.clips, t, 1 / FPS) * Math.min(1, track.volume) * fadeGain(mix, total, time) };
   };
 

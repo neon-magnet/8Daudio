@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   cutClips, cutSegments, DEFAULT_MOTION, detectPhrases, fadeGain, overwriteSegments, positionAt, removeSegment, segmentIndexAt,
-  simplifyPath, sourceTime, splitSegments,
+  closeGate, openGate, simplifyPath, sourceTime, splitSegments,
 } from '../src/shared/motion.js';
 import { Limiter, makeImpulseResponse, TrackSpatializer } from '../src/shared/spatializer.js';
 import { encodeWav } from '../src/shared/wav.js';
@@ -228,6 +228,17 @@ test('手描きの上書き: 描いた範囲だけ変わり、点の間引きで
   near(positionAt({ segments: out }, 4).angle, points[60].angle, 1.6);
   near(positionAt({ segments: out }, 10).angle, angleAt(base[0], 10));
   assert.equal(overwriteSegments(base, 0, Infinity, { mode: 'path', path }).length, 1);
+});
+
+test('人ごとの範囲: 声を別の人へ移しても、抜けや重なりがない', () => {
+  const [a, b] = [[{ start: 0, end: 4 }, { start: 6, end: 9 }], [{ start: 4, end: 6 }]];
+  assert.deepEqual(closeGate(a, 1, 2), [{ start: 0, end: 1 }, { start: 2, end: 4 }, { start: 6, end: 9 }]);
+  assert.deepEqual(closeGate(a, 6, 9), [{ start: 0, end: 4 }]);
+  assert.deepEqual(closeGate(a, 4, 6), a);
+  assert.deepEqual(openGate(b, 1, 2), [{ start: 1, end: 2 }, { start: 4, end: 6 }]);
+  const config = { separation: 1, segments: [seg({ mode: 'fixed', angle: -90 })], gate: [{ start: 0.5, end: 1 }], clips: null };
+  const [L] = render(config, noise(SR * 1.5));
+  assert.ok(rms(L, 0, SR * 0.45) < 1e-6 && rms(L, SR * 0.6, SR) > 0.1 && rms(L, SR * 1.4) < 1e-3);
 });
 
 test('フェード: 端で無音、間は元の音量', () => {

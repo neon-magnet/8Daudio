@@ -68,6 +68,21 @@ export function cutClips(clips, duration, a, b) {
   }, []);
 }
 
+// ───────── 人ごとの音の範囲 ─────────
+// gate は、そのトラックで鳴らす範囲 [{ start, end }](元の音声の時間)。null なら全部鳴らす。
+
+export const gateAt = (gate, source) => gate.find((r) => source >= r.start && source < r.end);
+export const isOpen = (track, t) => !track.gate || Boolean(gateAt(track.gate, sourceTime(track.clips, t)));
+
+/** gate から a〜b を除く。 */
+export const closeGate = (gate, a, b) => gate.flatMap((r) => [
+  { start: r.start, end: Math.min(r.end, a) }, { start: Math.max(r.start, b), end: r.end },
+].filter((x) => x.end - x.start > 0.001)
+  .filter((x, i, list) => !i || x.start !== list[0].start));
+
+/** gate に a〜b を加える。 */
+export const openGate = (gate, a, b) => [...closeGate(gate, a, b), { start: a, end: b }].sort((x, y) => x.start - y.start);
+
 // ───────── 位置 ─────────
 
 function pathAt(path, t) {
