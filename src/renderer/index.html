@@ -12,13 +12,14 @@
   <button id="rewind" title="先頭に戻る(Return)" aria-label="先頭に戻る">⏮&#xFE0E;</button>
   <output id="time">0:00.0 / 0:00.0</output>
   <div class="spacer"></div>
-  <button id="alternate" title="トラックを順番に左・右へ固定します">トラックを左右に分ける</button>
+  <button id="alternate" title="トラックを順番に左・右へ固定します">左右に分ける</button>
   <div class="zoom" role="group" aria-label="表示倍率">
     <button id="zoomOut" aria-label="縮小">−</button>
     <button id="zoomFit">全体</button>
     <button id="zoomIn" aria-label="拡大">+</button>
   </div>
   <button id="add">音声を追加</button>
+  <button id="batch">まとめて変換</button>
   <button id="export" class="primary">書き出す</button>
 </header>
 
@@ -31,6 +32,7 @@
       <h1>音声ファイルをここにドロップ</h1>
       <p>曲を入れるとすぐに8Dで再生できます。声や楽器ごとに分けて、左右の位置も決められます。</p>
       <button id="emptyAdd" class="primary">音声を追加</button>
+      <button id="emptyBatch">複数の曲をまとめて8Dに変換</button>
       <small>MP3 / M4A / WAV / FLAC / OGG</small>
     </div>
   </section>
@@ -39,44 +41,107 @@
     <canvas id="radar" aria-label="上から見た音の位置。点をドラッグすると選択中の音を動かせます"></canvas>
     <div id="controls" hidden>
       <section>
+        <button id="record" class="wide" title="再生しながら、図の点をドラッグした通りに音を動かします"><i></i><span>動きを手描きで記録</span></button>
+        <p id="recordHint" class="note" hidden>図の点をドラッグしている間の動きが記録されます。離すと元の動きに戻ります。</p>
+        <div class="row"><select id="preset" aria-label="プリセット"></select><button id="applyPreset">適用</button></div>
+        <div class="row"><button id="savePreset">今の設定を保存</button><button id="deletePreset">保存した設定を削除</button></div>
+      </section>
+      <section>
         <h2 id="segmentTitle">区間</h2>
         <div class="segmented" id="mode" role="radiogroup" aria-label="動き方">
           <button data-mode="fixed" role="radio">固定</button>
           <button data-mode="orbit" role="radio">回転</button>
           <button data-mode="swing" role="radio">往復</button>
+          <button data-mode="path" role="radio">手描き</button>
         </div>
         <div class="quick" id="quick">
-          <button data-angle="-90">左</button><button data-angle="0">正面</button><button data-angle="180">後ろ</button><button data-angle="90">右</button>
+          <button data-angle="-90">左</button><button data-angle="0">正面</button><button data-angle="180">後ろ</button><button data-angle="90">右</button><button data-angle="0" data-height="90">上</button>
         </div>
         <label data-for="fixed orbit swing"><span id="angleLabel">位置</span><input type="range" data-seg="angle" min="-180" max="180" step="1"><output></output></label>
-        <label data-for="orbit swing"><span>1周の時間</span><input type="range" data-seg="period" min="1" max="30" step="0.5"><output></output></label>
+        <button id="sync" class="wide" data-for="orbit swing">曲の拍に合わせる</button>
+        <label data-for="orbit swing" data-sync="off"><span>1周の時間</span><input type="range" data-seg="period" min="1" max="30" step="0.5"><output></output></label>
+        <label data-for="orbit swing" data-sync="on" class="pick"><span>1周の長さ</span><select id="beats"></select></label>
         <label data-for="swing"><span>振れ幅</span><input type="range" data-seg="range" min="10" max="180" step="5"><output></output></label>
         <label data-for="fixed orbit swing"><span>距離</span><input type="range" data-seg="distance" min="0" max="1" step="0.01"><output></output></label>
+        <label><span>高さ</span><input type="range" data-seg="height" min="-90" max="90" step="5"><output></output></label>
+        <label data-for="orbit"><span>回転の傾き</span><input type="range" data-seg="tilt" min="0" max="90" step="5"><output></output></label>
         <div class="row" data-for="orbit swing"><button id="reverse">向きを逆にする</button></div>
         <div class="row"><button id="muteSegment">この区間を消音</button><button id="applyAll">全区間に適用</button></div>
       </section>
-      <section>
-        <h2>区間の編集</h2>
+      <details id="tempoBox">
+        <summary>テンポと拍</summary>
+        <button id="detectTempo" class="wide">テンポを検出</button>
+        <div id="tempoEdit" hidden>
+          <label class="pick"><span>テンポ</span><span class="inline"><input type="number" id="bpm" min="30" max="300" step="0.001"> BPM</span></label>
+          <div class="row"><button data-tempo="half">÷2</button><button data-tempo="double">×2</button></div>
+          <div class="row"><button data-tempo="-beat">◀ 1拍</button><button data-tempo="-ms">◀ 10ms</button><button data-tempo="+ms">10ms ▶</button><button data-tempo="+beat">1拍 ▶</button></div>
+          <p class="note">波形の縦線が拍です。ずれていたら、上のボタンで合わせてください。</p>
+        </div>
+      </details>
+      <details open>
+        <summary>区間の編集</summary>
         <div class="row"><button id="split" title="S">再生位置で分割</button><button id="merge" title="Delete">前の区間と結合</button></div>
+        <label><span>つなぎ方</span><input type="range" data-seg="glide" min="0" max="5" step="0.1"><output></output></label>
+        <button id="glideAll" class="wide">このつなぎ方を全区間に使う</button>
         <button id="phrases" class="wide" title="無音で区切り、ひと声ごとに左・右・左…と割り当てます">ひと声ごとに左右へ振り分け</button>
-      </section>
-      <section>
-        <h2>声と楽器に分ける</h2>
+      </details>
+      <details>
+        <summary>切り取り</summary>
+        <div class="row"><button id="trimStart">再生位置より前を削除</button><button id="trimEnd">後ろを削除</button></div>
+        <button id="cutSegment" class="wide">選んだ区間を切り取って詰める</button>
+        <label class="check"><input type="checkbox" id="linked" checked> すべてのトラックを同時に切る</label>
+      </details>
+      <details id="speakerBox">
+        <summary>話している人</summary>
+        <div class="row"><select id="speakerCount" aria-label="人数"><option value="2">2人</option><option value="3">3人</option><option value="4">4人</option><option value="5">5人</option><option value="6">6人</option><option value="0">人数も自動</option></select><button id="findSpeakers">人ごとに左右へ分ける</button></div>
+        <div id="speakerEdit" hidden>
+          <div id="speakers"></div>
+          <p class="note">選んだ区間で話している人</p>
+          <div class="row" id="assign"></div>
+        </div>
+      </details>
+      <details open>
+        <summary>声と楽器に分ける</summary>
         <button id="sep2" class="wide">ボーカルと伴奏に分ける</button>
         <button id="sep4" class="wide">声・ドラム・ベース・その他に分ける</button>
-      </section>
-      <section>
-        <h2>トラック全体</h2>
+      </details>
+      <details open>
+        <summary>トラック全体</summary>
         <label><span>左右の分離</span><input type="range" data-track="separation" min="0" max="1" step="0.01"><output></output></label>
         <label><span>音の広がり</span><input type="range" data-track="width" min="0" max="120" step="1"><output></output></label>
         <label><span>響き</span><input type="range" data-track="reverb" min="0" max="1" step="0.01"><output></output></label>
         <button id="removeTrack" class="wide danger">トラックを削除</button>
-      </section>
+      </details>
+      <details open>
+        <summary>作品全体のフェード</summary>
+        <label><span>始まり</span><input type="range" data-mix="fadeIn" min="0" max="15" step="0.5"><output></output></label>
+        <label><span>終わり</span><input type="range" data-mix="fadeOut" min="0" max="15" step="0.5"><output></output></label>
+      </details>
     </div>
     <p id="hint">トラックを選ぶと、ここで位置と動きを編集できます。</p>
   </aside>
 </main>
 
+<dialog id="exportDialog"><form method="dialog" class="card">
+  <h2>書き出す</h2>
+  <button value="audio" id="exportAudio" class="choice"><b>音声</b>WAV または M4A</button>
+  <label class="field">動画に表示する曲名<input type="text" id="videoTitle" maxlength="80"></label>
+  <div class="row"><button value="wide" id="exportWide" class="choice"><b>動画 16:9</b>YouTube など</button><button value="square" class="choice"><b>動画 1:1</b>正方形</button><button value="tall" class="choice"><b>動画 9:16</b>縦長</button></div>
+  <button value="">キャンセル</button>
+</form></dialog>
+<dialog id="batchDialog"><form method="dialog" class="card">
+  <h2>まとめて変換</h2>
+  <ul id="batchFiles"></ul>
+  <button type="button" id="batchAdd">曲を選ぶ…</button>
+  <label class="field">動き<select id="batchPreset"></select></label>
+  <label class="field">形式<select id="batchFormat"><option value="wav">WAV(高音質)</option><option value="m4a">M4A(容量が小さい)</option></select></label>
+  <div class="row"><button value="">キャンセル</button><button value="start" id="batchStart" class="primary">保存先を選んで変換</button></div>
+</form></dialog>
+<dialog id="presetDialog"><form method="dialog" class="card">
+  <h2>今の設定を保存</h2>
+  <label class="field">名前<input type="text" id="presetName" maxlength="30" required></label>
+  <div class="row"><button value="" formnovalidate>キャンセル</button><button value="save" class="primary">保存</button></div>
+</form></dialog>
 <div id="busy" hidden><div class="card" role="status"><p id="busyText"></p><progress id="busyBar" max="1"></progress><button id="busyCancel">中止</button></div></div>
 <div id="toast" role="alert" hidden><span></span><button id="toastAction" hidden></button><button id="toastClose" aria-label="閉じる">×</button></div>
 <script type="module" src="app.js"></script>

@@ -1,7 +1,7 @@
 {
   "name": "eightd-studio",
   "productName": "8D Studio",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "音声ごとに左右の位置と動きを編集できる8Dオーディオ作成アプリ",
   "author": "neon-magnet",
   "private": true,
@@ -35,6 +35,7 @@
     }
   },
   "dependencies": {
+    "mp4-muxer": "^5.2.2",
     "onnxruntime-node": "^1.22.0"
   },
   "devDependencies": {

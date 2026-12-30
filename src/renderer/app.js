@@ -1,7 +1,13 @@
-import { angleAt, DEFAULT_MOTION, detectPhrases, normalizeAngle, removeSegment, segmentIndexAt, splitSegments } from '../shared/motion.js';
+import {
+  clipsLength, cutClips, cutSegments, DEFAULT_MOTION, detectPhrases, leadIn, normalizeAngle, overwriteSegments, positionAt,
+  removeSegment, segmentIndexAt, simplifyPath, speakerAngles, splitSegments, untilt,
+} from '../shared/motion.js';
+import { detectTempo } from '../shared/tempo.js';
 import { encodeWav } from '../shared/wav.js';
-import { computePeaks, describe, drawLane, drawRadar, drawRuler, formatTime, radarGeometry } from './draw.js';
-import { decode, Engine, RATE } from './engine.js';
+import { computePeaks, describe, drawLane, drawRadar, drawRuler, formatTime, radarGeometry, speakerName } from './draw.js';
+import { decode, Engine, flatten, RATE } from './engine.js';
+import { deletePreset, fillPresets, listPresets, motionOnly, presetMotion, savePreset } from './presets.js';
+import { encodeVideo } from './video.js';
 
 const $ = (id) => document.getElementById(id);
 const api = window.studio;
@@ -9,6 +15,7 @@ const media = new Map(); // path -> { buffer, peaks }
 const engine = new Engine(media);
 
 let tracks = [];
+let mix = { fadeIn: 0, fadeOut: 0 }; // 作品全体の設定(秒)
 let selected = { track: null, segment: 0 };
 let view = { start: 0, pps: 20 };
 let projectPath = null;
@@ -20,17 +27,23 @@ if (api.platform === 'darwin') document.body.classList.add('mac');
 
 const baseName = (p) => p.split(/[\\/]/).pop().replace(/\.[^.]+$/, '');
 const errorText = (e) => e.message.replace(/^Error invoking remote method '[^']+': (\w*Error: )?/, '');
-const trackEnd = (t) => t.offset + (media.get(t.path)?.buffer.duration ?? 0);
+const trackLength = (t) => clipsLength(t.clips, media.get(t.path)?.buffer.duration ?? 0);
+const trackEnd = (t) => t.offset + trackLength(t);
 const duration = () => Math.max(0, ...tracks.map(trackEnd));
 const currentTrack = () => tracks.find((t) => t.id === selected.track);
 const currentSegment = () => currentTrack()?.segments[selected.segment];
 
-const newTrack = (path, name, motion = {}, extra = {}) => ({
-  id: crypto.randomUUID(), name, path, offset: 0, volume: 1, mute: false, solo: false,
-  separation: 0.8, width: 40, reverb: 0.25,
-  segments: [{ ...DEFAULT_MOTION, start: 0, ...motion }],
-  ...extra,
-});
+function newTrack(path, name, motion = {}, extra = {}) {
+  const id = crypto.randomUUID();
+  return {
+    id, name, path, offset: 0, volume: 1, mute: false, solo: false,
+    separation: 0.8, width: 40, reverb: 0.25,
+    group: id, // 同じ曲から分けたトラックは同じ値になり、テンポを共有する
+    clips: null, tempo: null, speakers: null, // speakers は人ごとの角度
+    segments: [{ ...DEFAULT_MOTION, start: 0, ...motion }],
+    ...extra,
+  };
+}
 
 let toastTimer;
 function toast(text, action) {
@@ -67,7 +80,7 @@ async function withBusy(text, fn, onCancel) {
 
 // ───────── 取り消し ─────────
 
-const snapshot = () => JSON.stringify(tracks);
+const snapshot = () => JSON.stringify({ tracks, mix });
 let committed = snapshot();
 let saved = committed;
 let undoStack = [];
@@ -90,7 +103,7 @@ function travel(from, to) {
   const before = structureKey();
   to.push(committed);
   committed = from.pop();
-  tracks = JSON.parse(committed);
+  ({ tracks, mix } = JSON.parse(committed));
   api.setDirty(committed !== saved);
   refresh();
   if (structureKey() !== before) restart();
@@ -104,8 +117,9 @@ function resetHistory() {
 }
 
 /** これが変わったときは音声経路を組み直す必要がある。 */
-const structureKey = () => tracks.map((t) => `${t.id}:${t.offset}`).join();
-const restart = () => (engine.playing ? engine.seek(engine.now(), tracks) : undefined);
+const structureKey = () => JSON.stringify([mix, tracks.map((t) => [t.id, t.offset, t.clips])]);
+const seek = (t) => engine.seek(t, tracks, mix);
+const restart = () => (engine.playing ? seek(engine.now()) : undefined);
 
 // ───────── 表示 ─────────
 
@@ -178,6 +192,8 @@ function refresh() {
 const UNITS = {
   angle: (v) => `${Math.round(v)}°`, period: (v) => `${v}秒`, range: (v) => `${v}°`, width: (v) => `${v}°`,
   distance: (v) => `${Math.round(v * 100)}%`, separation: (v) => `${Math.round(v * 100)}%`, reverb: (v) => `${Math.round(v * 100)}%`,
+  height: (v) => (v ? `${v > 0 ? '上' : '下'} ${Math.abs(v)}°` : '耳の高さ'), tilt: (v) => (v === 90 ? '縦' : `${v}°`),
+  glide: (v) => (v ? `${v}秒` : 'すぐ'), fadeIn: (v) => (v ? `${v}秒` : 'なし'), fadeOut: (v) => (v ? `${v}秒` : 'なし'),
 };
 
 function refreshInspector() {
@@ -187,20 +203,36 @@ function refreshInspector() {
   $('hint').hidden = Boolean(seg);
   if (!seg) return;
   $('segmentTitle').textContent = track.segments.length > 1
-    ? `区間 ${selected.segment + 1} / ${track.segments.length}(${describe(seg)})` : '位置と動き';
-  for (const b of $('mode').children) b.setAttribute('aria-checked', b.dataset.mode === seg.mode);
-  for (const el of $('controls').querySelectorAll('[data-for]')) el.hidden = !el.dataset.for.split(' ').includes(seg.mode);
-  $('angleLabel').textContent = { fixed: '位置', orbit: '開始位置', swing: '中心' }[seg.mode];
+    ? `区間 ${selected.segment + 1} / ${track.segments.length}(${describe(seg, track.tempo)})` : '位置と動き';
+  for (const b of $('mode').children) {
+    b.setAttribute('aria-checked', b.dataset.mode === seg.mode);
+    if (b.dataset.mode === 'path') b.disabled = !seg.path;
+  }
+  for (const el of $('controls').querySelectorAll('[data-for]')) {
+    const synced = seg.beats && track.tempo ? 'on' : 'off';
+    el.hidden = !el.dataset.for.split(' ').includes(seg.mode) || (el.dataset.sync ?? synced) !== synced;
+  }
+  $('angleLabel').textContent = { orbit: '開始位置', swing: '中心' }[seg.mode] ?? '位置';
   for (const input of $('controls').querySelectorAll('input[type=range]')) {
-    const key = input.dataset.seg ?? input.dataset.track;
-    const value = (input.dataset.seg ? seg : track)[key];
+    const { key, target } = inputTarget(input);
+    if (!key) continue;
+    const value = target[key];
     input.value = value;
     input.nextElementSibling.textContent = UNITS[key](value);
   }
   $('muteSegment').setAttribute('aria-pressed', seg.muted);
-  $('merge').disabled = $('applyAll').disabled = track.segments.length < 2;
+  const single = track.segments.length < 2;
+  for (const id of ['merge', 'applyAll', 'glideAll', 'cutSegment']) $(id).disabled = single;
+  $('controls').querySelector('[data-seg=glide]').disabled = selected.segment === 0;
+  $('sync').setAttribute('aria-pressed', Boolean(seg.beats && track.tempo));
+  $('beats').value = seg.beats || 8;
+  $('tempoEdit').hidden = !track.tempo;
+  $('detectTempo').textContent = track.tempo ? 'テンポを検出し直す' : 'テンポを検出';
+  if (track.tempo && document.activeElement !== $('bpm')) $('bpm').value = track.tempo.bpm;
+  $('deletePreset').disabled = !listPresets().find((p) => p.name === $('preset').value)?.own;
+  refreshSpeakers(track, seg);
   const loaded = media.has(track.path);
-  for (const id of ['sep2', 'sep4', 'phrases', 'split']) $(id).disabled = !loaded;
+  for (const id of ['sep2', 'sep4', 'phrases', 'split', 'record', 'detectTempo', 'sync', 'trimStart', 'trimEnd', 'findSpeakers']) $(id).disabled = !loaded;
 }
 
 let redrawQueued = false;
@@ -210,7 +242,7 @@ function drawTimeline() {
   requestAnimationFrame(() => {
     redrawQueued = false;
     drawRuler($('ruler'), view);
-    for (const t of tracks) drawLane(rows.get(t.id).canvas, t, media.get(t.path), view, t.id === selected.track ? selected.segment : -1);
+    for (const t of tracks) drawLane(rows.get(t.id).canvas, t, media.get(t.path), view, t.id === selected.track ? selected.segment : -1, { mix, total: duration() });
   });
 }
 
@@ -219,6 +251,7 @@ function frame() {
   const total = duration();
   if (engine.playing) {
     if (now >= total + 1.5) {
+      stopRecordMode();
       engine.pause();
       engine.position = now = 0;
       view.start = 0;
@@ -237,15 +270,23 @@ function frame() {
   head.style.height = `${28 + tracks.length * 92}px`;
   head.style.transform = `translateX(${$('ruler').offsetLeft + x}px)`;
 
+  recordPoint(now);
+
   const solo = tracks.some((t) => t.solo);
+  let path = null;
   drawRadar($('radar'), tracks.map((t, i) => {
     const local = Math.max(0, now - t.offset);
-    const seg = t.segments[segmentIndexAt(t.segments, local)];
+    const place = positionAt(t, local);
+    const seg = place.segment;
+    const isSelected = t.id === selected.track;
+    const drawing = recording?.track === t;
+    if (drawing) Object.assign(place, recording.pointer);
+    if (isSelected) path = drawing ? recording.points : seg.mode === 'path' ? seg.path : null;
     return {
-      number: i + 1, angle: angleAt(seg, local), distance: seg.distance, selected: t.id === selected.track,
+      ...place, number: i + 1, selected: isSelected, recording: drawing,
       silent: seg.muted || (solo ? !t.solo : t.mute) || now >= trackEnd(t),
     };
-  }));
+  }), path);
   requestAnimationFrame(frame);
 }
 
@@ -298,10 +339,13 @@ function laneDown(e, track, canvas) {
   if (boundary) {
     select(track.id, boundary);
     const min = track.segments[boundary - 1].start + 0.05;
-    const max = (track.segments[boundary + 1]?.start ?? media.get(track.path)?.buffer.duration ?? Infinity) - 0.05;
+    const max = (track.segments[boundary + 1]?.start ?? trackLength(track)) - 0.05;
     drag(canvas, e, {
       move: (m) => {
-        track.segments[boundary].start = Math.max(min, Math.min(max, timeAt(m.offsetX) - track.offset));
+        const seg = track.segments[boundary];
+        const start = Math.max(min, Math.min(max, timeAt(m.offsetX) - track.offset));
+        if (seg.mode === 'path') seg.shift += start - seg.start; // 手描きの動きは音に合わせたまま、範囲だけ変える
+        seg.start = start;
         refresh();
       },
       end: commit,
@@ -324,20 +368,21 @@ function laneDown(e, track, canvas) {
       if (moved) {
         commit();
         restart();
-      } else engine.seek(t, tracks);
+      } else seek(t);
     },
   });
 }
 
 $('ruler').addEventListener('pointerdown', (e) => {
-  engine.seek(timeAt(e.offsetX), tracks);
+  finishRecording();
+  seek(timeAt(e.offsetX));
   let target = null;
   drag($('ruler'), e, {
     move: (m) => {
       target = timeAt(m.offsetX);
       if (!engine.playing) engine.position = target;
     },
-    end: () => { if (target !== null) engine.seek(target, tracks); },
+    end: () => { if (target !== null) seek(target); },
   });
 });
 
@@ -353,28 +398,105 @@ $('timeline').addEventListener('wheel', (e) => {
   }
 }, { passive: false });
 
+const radarPoint = (e) => {
+  const { cx, cy, inner, outer } = radarGeometry($('radar'));
+  const [dx, dy] = [e.offsetX - cx, e.offsetY - cy];
+  return {
+    angle: (Math.atan2(dx, -dy) * 180) / Math.PI,
+    distance: Math.max(0, Math.min(1, (Math.hypot(dx, dy) - inner) / (outer - inner))),
+  };
+};
+
 $('radar').addEventListener('pointerdown', (e) => {
-  const seg0 = currentTrack();
-  if (!seg0) return;
-  const now = Math.max(0, engine.now() - seg0.offset);
-  const index = segmentIndexAt(seg0.segments, now);
-  if (index !== selected.segment) select(seg0.id, index);
+  const track = currentTrack();
+  if (!track) return;
+  if (recordMode && engine.playing) {
+    beginRecording(track, radarPoint(e));
+    drag($('radar'), e, { move: (m) => { if (recording) recording.pointer = radarPoint(m); }, end: finishRecording });
+    return;
+  }
+  const index = segmentUnderPlayhead(track);
+  if (index !== selected.segment) select(track.id, index);
+  if (currentSegment().mode === 'path') return toast('手描きの区間です。描き直すには「動きを手描きで記録」を使ってください');
   const apply = (m) => {
-    const { cx, cy, inner, outer } = radarGeometry($('radar'));
-    const [dx, dy] = [m.offsetX - cx, m.offsetY - cy];
+    const { angle, distance } = radarPoint(m);
     const seg = currentSegment();
-    const local = Math.max(0, engine.now() - currentTrack().offset);
+    const now = positionAt(track, Math.max(0, engine.now() - track.offset), selected.segment);
     // 動いている音も、つかんだ点が指の位置に来るように基準の角度をずらす
-    const delta = (Math.atan2(dx, -dy) * 180) / Math.PI - angleAt(seg, local);
-    seg.angle = normalizeAngle(seg.angle + delta);
-    seg.distance = Math.max(0, Math.min(1, (Math.hypot(dx, dy) - inner) / (outer - inner)));
+    seg.angle = normalizeAngle(seg.angle + untilt(angle, seg.tilt) - untilt(now.angle, seg.tilt));
+    if (Math.abs(now.elevation) < 20) seg.distance = distance; // 上や下にある音は、図の上の長さが距離を表さない
     refresh();
   };
   apply(e);
   drag($('radar'), e, { move: apply, end: commit });
 });
 
+// ───────── 手描き ─────────
+
+let recordMode = false; // 記録の待ち受け中
+let recording = null; // 描いている最中の { track, from, points, pointer }
+
+function beginRecording(track, pointer) {
+  const from = engine.now() - track.offset;
+  if (from < 0 || from >= trackLength(track) - 0.1) return;
+  recording = { track, from: from < 0.1 ? 0 : from, points: [], pointer };
+}
+
+/** 画面を描くたびに、指の位置を記録して音にもすぐ反映する。 */
+function recordPoint(now) {
+  if (!recording) return;
+  const { track, from, points, pointer } = recording;
+  const t = Math.max(0, now - track.offset - from);
+  if (!points.length || t > points.at(-1).t) points.push({ t, ...pointer });
+  engine.live = { id: track.id, position: { ...pointer } };
+  engine.update(tracks);
+  if (now >= trackEnd(track)) finishRecording();
+}
+
+function finishRecording() {
+  if (!recording) return;
+  const { track, from, points } = recording;
+  recording = null;
+  engine.live = null;
+  const length = points.at(-1)?.t ?? 0;
+  if (length < 0.1) return refresh();
+  const end = from + length;
+  track.segments = overwriteSegments(track.segments, from, end > trackLength(track) - 0.1 ? Infinity : end, {
+    mode: 'path', glide: 0.15, muted: false,
+    path: simplifyPath(points).map((p) => ({
+      t: Math.round(p.t * 1000) / 1000, angle: Math.round(p.angle * 10) / 10, distance: Math.round(p.distance * 1000) / 1000,
+    })),
+  });
+  selected = { track: track.id, segment: segmentIndexAt(track.segments, from) };
+  commit();
+}
+
+function setRecordMode(on) {
+  recordMode = on;
+  $('record').setAttribute('aria-pressed', on);
+  $('record').lastElementChild.textContent = on ? '記録を終わる' : '動きを手描きで記録';
+  $('recordHint').hidden = !on;
+}
+
+function stopRecordMode() {
+  finishRecording();
+  if (recordMode) setRecordMode(false);
+}
+
+$('record').addEventListener('click', async () => {
+  if (recordMode) return togglePlay();
+  setRecordMode(true);
+  if (!engine.playing) await togglePlay();
+});
+
 // ───────── 右側の設定 ─────────
+
+/** スライダーが動かす値の持ち主。 */
+function inputTarget({ dataset }) {
+  if (dataset.seg) return { key: dataset.seg, target: currentSegment() };
+  if (dataset.track) return { key: dataset.track, target: currentTrack() };
+  return { key: dataset.mix, target: mix };
+}
 
 function editSegment(change) {
   Object.assign(currentSegment(), change);
@@ -382,30 +504,32 @@ function editSegment(change) {
 }
 
 for (const b of $('mode').children) b.addEventListener('click', () => editSegment({ mode: b.dataset.mode }));
-for (const b of $('quick').children) b.addEventListener('click', () => editSegment({ mode: 'fixed', angle: +b.dataset.angle }));
+for (const b of $('quick').children) b.addEventListener('click', () => editSegment({ mode: 'fixed', angle: +b.dataset.angle, height: +(b.dataset.height ?? 0) }));
 for (const input of $('controls').querySelectorAll('input[type=range]')) {
   input.addEventListener('input', () => {
-    if (input.dataset.seg) currentSegment()[input.dataset.seg] = +input.value;
-    else currentTrack()[input.dataset.track] = +input.value;
+    const { key, target } = inputTarget(input);
+    target[key] = +input.value;
     refresh();
   });
-  input.addEventListener('change', commit);
+  input.addEventListener('change', () => {
+    commit();
+    if (input.dataset.mix) restart();
+  });
 }
 $('reverse').addEventListener('click', () => editSegment({ direction: -currentSegment().direction }));
 $('muteSegment').addEventListener('click', () => editSegment({ muted: !currentSegment().muted }));
 $('applyAll').addEventListener('click', () => {
   const track = currentTrack();
-  const { start: _, ...motion } = currentSegment();
-  track.segments = track.segments.map((s) => ({ ...motion, start: s.start }));
+  const motion = motionOnly(currentSegment());
+  track.segments = track.segments.map((s) => ({ ...s, ...motion, shift: 0 }));
   commit();
 });
 
 function split() {
   const track = currentTrack();
-  const m = track && media.get(track.path);
-  if (!m) return;
+  if (!track || !media.has(track.path)) return;
   const t = engine.now() - track.offset;
-  const next = t > 0 && t < m.buffer.duration - 0.05 && splitSegments(track.segments, t);
+  const next = t > 0 && t < trackLength(track) - 0.05 && splitSegments(track.segments, t);
   if (!next) return toast('ここでは分割できません。分けたい位置をクリックしてから、もう一度押してください');
   track.segments = next;
   selected.segment = segmentIndexAt(next, t);
@@ -420,15 +544,23 @@ function merge() {
   commit();
 }
 
+/** 左右への振り分けで使う、動かない区間のひな形。 */
+const fixedBase = ({ segments: [{ speaker, ...first }] }) => ({ ...first, mode: 'fixed', muted: false, shift: 0, height: 0 });
+
 $('split').addEventListener('click', split);
 $('merge').addEventListener('click', merge);
-$('phrases').addEventListener('click', () => {
+$('glideAll').addEventListener('click', () => {
+  const { glide } = currentSegment();
+  for (const s of currentTrack().segments) s.glide = glide;
+  commit();
+});
+$('phrases').addEventListener('click', async () => {
   const track = currentTrack();
   const { buffer } = media.get(track.path);
-  const channels = Array.from({ length: buffer.numberOfChannels }, (_, c) => buffer.getChannelData(c));
-  const starts = detectPhrases(channels, buffer.sampleRate);
+  const starts = detectPhrases(await flatten(buffer, track.clips, buffer.numberOfChannels, buffer.sampleRate), buffer.sampleRate);
   if (starts.length < 2) return toast('無音の区切りが見つかりませんでした。曲の場合は、先にボーカルを分けてからお試しください');
-  const base = { ...track.segments[0], mode: 'fixed', muted: false };
+  const base = fixedBase(track);
+  track.speakers = null;
   track.segments = starts.map((s, i) => ({ ...base, start: i ? s : 0, angle: i % 2 ? 90 : -90 }));
   selected.segment = 0;
   commit();
@@ -438,7 +570,8 @@ $('alternate').addEventListener('click', () => {
   // 分離元など消音中のトラックは数えない
   const active = tracks.filter((t) => !t.mute);
   (active.length > 1 ? active : tracks).forEach((t, i) => {
-    t.segments = [{ ...t.segments[0], start: 0, mode: 'fixed', angle: i % 2 ? 90 : -90 }];
+    t.speakers = null;
+    t.segments = [{ ...fixedBase(t), start: 0, angle: i % 2 ? 90 : -90 }];
   });
   commit();
 });
@@ -449,18 +582,206 @@ $('removeTrack').addEventListener('click', () => {
   else engine.pause();
 });
 
+// ───────── プリセット ─────────
+
+fillPresets($('preset'));
+$('preset').addEventListener('change', refreshInspector);
+$('applyPreset').addEventListener('click', async () => {
+  const preset = listPresets().find((p) => p.name === $('preset').value);
+  const track = currentTrack();
+  const seg = currentSegment();
+  if (preset.motion.beats && !track.tempo && !await findTempo(track)) return;
+  Object.assign(seg, presetMotion(preset), { shift: 0 });
+  Object.assign(track, preset.track);
+  commit();
+});
+$('savePreset').addEventListener('click', () => { $('presetName').value = ''; openDialog('presetDialog'); });
+$('presetDialog').addEventListener('close', () => {
+  const name = $('presetName').value.trim();
+  if ($('presetDialog').returnValue !== 'save' || !name) return;
+  if (listPresets().some((p) => !p.own && p.name === name)) return toast('同じ名前のプリセットが最初から入っています。別の名前にしてください');
+  savePreset(name, currentSegment(), currentTrack());
+  fillPresets($('preset'), name);
+  refreshInspector();
+  toast(`「${name}」を保存しました`);
+});
+$('deletePreset').addEventListener('click', () => {
+  deletePreset($('preset').value);
+  fillPresets($('preset'));
+  refreshInspector();
+});
+
+function openDialog(id) {
+  stopRecordMode();
+  $(id).returnValue = '';
+  $(id).showModal();
+}
+
+// ───────── テンポ ─────────
+
+$('beats').replaceChildren(...[1, 2, 4, 8, 16, 32, 64].map((n) => new Option(n < 4 ? `${n}拍` : `${n}拍(4拍子で${n / 4}小節)`, n)));
+
+const detectIn = (buffer) => detectTempo(Array.from({ length: buffer.numberOfChannels }, (_, c) => buffer.getChannelData(c)), buffer.sampleRate);
+
+/** 同じ曲から分けたトラックには同じテンポを入れる。 */
+function setTempo(track, tempo) {
+  for (const t of tracks) if (t.group === track.group) t.tempo = tempo && { ...tempo };
+}
+
+/** テンポを調べて設定する。見つかったら true。 */
+async function findTempo(track) {
+  let found = null;
+  await withBusy('テンポを調べています…', async () => {
+    await new Promise((r) => { setTimeout(r, 50); }); // 進行表示を先に出す
+    const source = tracks.find((t) => t.id === track.group && media.has(t.path)) ?? track; // 分ける前の曲のほうが拍を拾いやすい
+    found = detectIn(media.get(source.path).buffer);
+    if (!found) return toast('一定のテンポが見つかりませんでした。拍がはっきりした曲でお試しください');
+    setTempo(track, found);
+    $('tempoBox').open = true;
+    toast(`${Math.round(found.bpm * 10) / 10} BPM と判定しました。速さが倍や半分に感じるときは「×2」「÷2」で直せます`);
+  });
+  return Boolean(found);
+}
+
+$('detectTempo').addEventListener('click', async () => { if (await findTempo(currentTrack())) commit(); });
+$('sync').addEventListener('click', async () => {
+  const track = currentTrack();
+  const seg = currentSegment();
+  if (seg.beats && track.tempo) return editSegment({ beats: 0, shift: 0 });
+  if (!track.tempo && !await findTempo(track)) return;
+  // いまの1周の時間に一番近い拍数から始める
+  const beats = (seg.period * track.tempo.bpm) / 60;
+  Object.assign(seg, { beats: [4, 8, 16, 32].reduce((a, b) => (Math.abs(Math.log(b / beats)) < Math.abs(Math.log(a / beats)) ? b : a)) });
+  commit();
+});
+$('beats').addEventListener('change', () => editSegment({ beats: +$('beats').value }));
+$('bpm').addEventListener('change', () => {
+  const track = currentTrack();
+  const bpm = +$('bpm').value;
+  if (bpm >= 30 && bpm <= 300) setTempo(track, { ...track.tempo, bpm });
+  $('bpm').blur();
+  commit();
+});
+for (const b of $('tempoEdit').querySelectorAll('[data-tempo]')) {
+  b.addEventListener('click', () => {
+    const track = currentTrack();
+    const { bpm, beat } = track.tempo;
+    const next = {
+      half: { bpm: bpm / 2, beat }, double: { bpm: bpm * 2, beat },
+      '-beat': { bpm, beat: beat - 60 / bpm }, '+beat': { bpm, beat: beat + 60 / bpm },
+      '-ms': { bpm, beat: beat - 0.01 }, '+ms': { bpm, beat: beat + 0.01 },
+    }[b.dataset.tempo];
+    if (next.bpm < 30 || next.bpm > 300) return;
+    setTempo(track, next);
+    commit();
+  });
+}
+
+// ───────── 切り取り ─────────
+
+/** 作品の時間 a〜b を取り除いて詰める。 */
+function cutTimeline(a, b) {
+  if (b - a < 0.01) return toast('切り取る部分がありません。再生位置を動かしてから、もう一度押してください');
+  finishRecording();
+  const now = engine.now();
+  const linked = $('linked').checked;
+  const next = tracks.flatMap((t) => {
+    if ((!linked && t.id !== selected.track) || !media.has(t.path)) return [t];
+    const length = trackLength(t);
+    const [from, to] = [a, b].map((x) => Math.max(0, Math.min(length, x - t.offset)));
+    const offset = linked ? t.offset - Math.max(0, Math.min(b, t.offset) - a) : t.offset;
+    if (to <= from) return [{ ...t, offset }];
+    const clips = cutClips(t.clips, media.get(t.path).buffer.duration, from, to);
+    return clips.length ? [{ ...t, offset, clips, segments: cutSegments(t.segments, from, to) }] : [];
+  });
+  if (!next.length) return toast('すべての音が消えてしまうため、切り取りませんでした');
+  tracks = next;
+  commit();
+  seek(now <= a ? now : Math.max(a, now - (b - a)));
+  scrollTo(view.start);
+}
+
+$('trimStart').addEventListener('click', () => cutTimeline($('linked').checked ? 0 : currentTrack().offset, engine.now()));
+$('trimEnd').addEventListener('click', () => cutTimeline(engine.now(), $('linked').checked ? duration() : trackEnd(currentTrack())));
+$('cutSegment').addEventListener('click', () => {
+  const track = currentTrack();
+  const end = track.segments[selected.segment + 1]?.start ?? trackLength(track);
+  cutTimeline(track.offset + currentSegment().start, track.offset + end);
+});
+
+// ───────── 話している人 ─────────
+
+function refreshSpeakers(track, seg) {
+  const list = track.speakers;
+  $('speakerEdit').hidden = !list;
+  if (!list) return;
+  if ($('speakers').children.length !== list.length) {
+    $('speakers').replaceChildren(...list.map((_, i) => {
+      const label = document.createElement('label');
+      label.innerHTML = '<span></span><input type="range" min="-180" max="180" step="5"><output></output>';
+      label.firstElementChild.textContent = `${speakerName(i)}さん`;
+      const input = label.querySelector('input');
+      input.addEventListener('input', () => { placeSpeaker(currentTrack(), i, +input.value); refresh(); });
+      input.addEventListener('change', commit);
+      return label;
+    }));
+    $('assign').replaceChildren(...list.map((_, i) => {
+      const button = document.createElement('button');
+      button.textContent = speakerName(i);
+      button.addEventListener('click', () => editSegment({ speaker: i, mode: 'fixed', angle: currentTrack().speakers[i] }));
+      return button;
+    }));
+  }
+  list.forEach((angle, i) => {
+    const label = $('speakers').children[i];
+    label.children[1].value = angle;
+    label.children[2].textContent = describe({ mode: 'fixed', angle, height: 0 });
+    $('assign').children[i].setAttribute('aria-pressed', seg.speaker === i);
+  });
+}
+
+function placeSpeaker(track, i, angle) {
+  track.speakers[i] = angle;
+  for (const s of track.segments) if (s.speaker === i) s.angle = angle;
+}
+
+$('findSpeakers').addEventListener('click', () => {
+  const track = currentTrack();
+  engine.pause();
+  firstProgress = null;
+  return withBusy('準備しています…', async () => {
+    const [samples] = await flatten(media.get(track.path).buffer, track.clips, 1, 16000);
+    const turns = await api.findSpeakers(samples, +$('speakerCount').value);
+    if (!turns) return;
+    const count = new Set(turns.map((t) => t.speaker)).size;
+    if (count < 2) return toast(count ? '1人分の声しか見つかりませんでした' : '話し声が見つかりませんでした。曲の場合は、先にボーカルを分けてからお試しください');
+    const base = fixedBase(track);
+    const angles = speakerAngles(count);
+    track.speakers = angles;
+    track.segments = turns.map((t, i) => ({ ...t, start: i ? leadIn(turns[i - 1].end, t.start) : 0 }))
+      .filter((t, i) => !i || t.speaker !== turns[i - 1].speaker)
+      .map((t) => ({ ...base, start: t.start, speaker: t.speaker, angle: angles[t.speaker] }));
+    selected = { track: track.id, segment: 0 };
+    commit();
+    toast(`${count}人の声に分けました。違うところは、区間を選んで「話している人」で直せます`);
+  }, () => api.cancelSeparation());
+});
+
 // ───────── ファイル ─────────
 
-async function load(path) {
-  if (media.has(path)) return;
+async function decodeFile(path) {
   const bytes = await api.readAudio(path);
   const exact = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-  let buffer;
   try {
-    buffer = await decode(exact);
+    return await decode(exact);
   } catch {
     throw new Error('音声として読み込めません');
   }
+}
+
+async function load(path) {
+  if (media.has(path)) return;
+  const buffer = await decodeFile(path);
   media.set(path, { buffer, peaks: computePeaks(buffer) });
 }
 
@@ -487,6 +808,7 @@ const importFiles = (paths) => paths.length && withBusy('音声を読み込ん�
 const chooseAndImport = async () => importFiles(await api.chooseAudio());
 
 async function openProject() {
+  stopRecordMode();
   if (committed !== saved && !confirm('保存していない変更があります。破棄して別のプロジェクトを開きますか?')) return;
   const file = await api.openProject();
   if (!file) return;
@@ -499,8 +821,9 @@ async function openProject() {
     engine.pause();
     engine.position = 0;
     tracks = data.tracks.map((t) => ({
-      ...newTrack(t.path, t.name), ...t, segments: t.segments.map((s) => ({ ...DEFAULT_MOTION, ...s })),
+      ...newTrack(t.path, t.name), group: t.id, ...t, segments: t.segments.map((s) => ({ ...DEFAULT_MOTION, ...s })),
     }));
+    mix = { fadeIn: 0, fadeOut: 0, ...data.mix };
     projectPath = file.path;
     resetHistory();
     const missing = [];
@@ -541,7 +864,7 @@ async function saveProject(as = false) {
   if (!path) return;
   try {
     const now = committed;
-    await api.writeProject(path, JSON.stringify({ app: '8d-studio', version: 1, tracks: JSON.parse(now) }, null, 2));
+    await api.writeProject(path, JSON.stringify({ app: '8d-studio', version: 2, ...JSON.parse(now) }, null, 2));
     projectPath = path;
     saved = now;
     api.setDirty(committed !== saved);
@@ -551,17 +874,121 @@ async function saveProject(as = false) {
   }
 }
 
-async function exportAudio() {
+const workName = () => (projectPath ? baseName(projectPath) : tracks[0].name);
+
+function chooseExport() {
   if (!tracks.length || busy) return;
-  const path = await api.chooseSave('audio', `${projectPath ? baseName(projectPath) : tracks[0].name} (8D)`);
+  if ($('videoTitle').dataset.work !== workName()) { // 別の作品になったら曲名を入れ直す
+    $('videoTitle').dataset.work = workName();
+    $('videoTitle').value = workName();
+  }
+  openDialog('exportDialog');
+}
+
+$('exportDialog').addEventListener('close', () => {
+  const choice = $('exportDialog').returnValue;
+  if (choice === 'audio') exportAudio();
+  else if (choice) exportVideo(choice, $('videoTitle').value.trim());
+});
+
+const exported = (path) => toast('書き出しました', { label: '保存場所を開く', run: () => api.reveal(path) });
+
+async function exportAudio() {
+  const path = await api.chooseSave('audio', `${workName()} (8D)`);
   if (!path) return;
   engine.pause();
   await withBusy('音声を書き出しています…', async () => {
-    const audio = await engine.render(tracks, duration());
+    const audio = await engine.render(tracks, duration(), mix);
     await api.writeAudio(path, encodeWav(audio, RATE, 24));
-    toast('書き出しました', { label: '保存場所を開く', run: () => api.reveal(path) });
+    exported(path);
   });
 }
+
+async function exportVideo(size, title) {
+  const path = await api.chooseSave('video', `${workName()} (8D)`);
+  if (!path) return;
+  engine.pause();
+  firstProgress = null;
+  const abort = new AbortController();
+  await withBusy('音声を準備しています…', async () => {
+    const total = duration();
+    const audio = await engine.render(tracks, total, mix);
+    const data = await encodeVideo({
+      audio, size, title, tracks, media, mix, total, signal: abort.signal,
+      onProgress: (value) => showProgress('動画を書き出しています…', value),
+    });
+    if (!data) return;
+    await api.writeVideo(path, data);
+    exported(path);
+  }, () => abort.abort());
+}
+
+// ───────── まとめて変換 ─────────
+
+let batchFiles = [];
+if (api.platform !== 'darwin') $('batchFormat').querySelector('[value=m4a]').remove();
+
+function refreshBatch() {
+  $('batchFiles').replaceChildren(...batchFiles.map((p) => Object.assign(document.createElement('li'), { textContent: baseName(p) })));
+  $('batchStart').disabled = !batchFiles.length;
+}
+
+function openBatch() {
+  if (busy) return;
+  batchFiles = [];
+  fillPresets($('batchPreset'), $('batchPreset').value);
+  refreshBatch();
+  openDialog('batchDialog');
+}
+
+$('batchAdd').addEventListener('click', async () => {
+  batchFiles = [...new Set([...batchFiles, ...await api.chooseAudio()])];
+  refreshBatch();
+});
+
+$('batchDialog').addEventListener('close', async () => {
+  if ($('batchDialog').returnValue !== 'start' || !batchFiles.length) return;
+  const files = batchFiles;
+  const preset = listPresets().find((p) => p.name === $('batchPreset').value);
+  const format = $('batchFormat').value;
+  if (!await api.chooseFolder()) return;
+  engine.pause();
+  let stopped = false;
+  await withBusy('変換しています…', async () => {
+    const failed = [];
+    const notes = [];
+    let last = null;
+    let done = 0;
+    for (const [i, path] of files.entries()) {
+      if (stopped) break;
+      const name = baseName(path);
+      $('busyText').textContent = `${i + 1} / ${files.length} 曲目: ${name}`;
+      $('busyBar').value = i / files.length;
+      try {
+        const buffer = await decodeFile(path);
+        const track = newTrack(path, name, presetMotion(preset), preset.track);
+        if (preset.motion.beats) {
+          track.tempo = detectIn(buffer);
+          if (!track.tempo) notes.push(name); // period の秒数で回す
+        }
+        const audio = await new Engine(new Map([[path, { buffer }]])).render([track], buffer.duration, { fadeIn: 0, fadeOut: 0 });
+        last = await api.writeBatch(`${name} (8D)`, format, encodeWav(audio, RATE, 24));
+        done++;
+      } catch (e) {
+        failed.push(`${name}: ${errorText(e)}`);
+      }
+    }
+    const text = [
+      `${done} 曲を変換しました`,
+      ...(notes.length ? [`テンポが見つからず秒数で回した曲: ${notes.join('、')}`] : []),
+      ...(failed.length ? [`できなかった曲 → ${failed.join(' / ')}`] : []),
+    ].join('。');
+    toast(text, last && { label: '保存場所を開く', run: () => api.reveal(last) });
+  }, () => {
+    stopped = true;
+    $('busyText').textContent = 'この曲が終わったら止めます…';
+  });
+});
 
 // ───────── 声と楽器の分離 ─────────
 
@@ -587,7 +1014,9 @@ const separateTrack = (fourStems) => {
     for (const { kind, path } of stems) {
       await load(path);
       const [label, motion] = STEMS[kind];
-      added.push(newTrack(path, `${label} - ${track.name}`, motion, { offset: track.offset, volume: track.volume }));
+      added.push(newTrack(path, `${label} - ${track.name}`, motion, {
+        offset: track.offset, volume: track.volume, group: track.group, clips: structuredClone(track.clips), tempo: track.tempo && { ...track.tempo },
+      }));
     }
     track.mute = true; // 元の曲と二重に鳴らないように
     track.solo = false;
@@ -609,27 +1038,37 @@ const remaining = (value) => {
   const sec = ((performance.now() - firstProgress.at) / 1000) * ((1 - value) / (value - firstProgress.value));
   return sec < 60 ? '(残り1分未満)' : `(残り約${Math.ceil(sec / 60)}分)`;
 };
-api.onSeparationProgress(({ stage, value }) => {
-  $('busyText').textContent = stage === 'download'
-    ? '分離モデルをダウンロードしています(初回のみ、約67MB)' : `声と楽器を分けています… ${Math.round(value * 100)}% ${remaining(value)}`;
+function showProgress(text, value) {
+  $('busyText').textContent = `${text} ${Math.round(value * 100)}% ${remaining(value)}`;
   $('busyBar').value = value;
+}
+api.onSeparationProgress(({ stage, value, megabytes }) => {
+  if (stage === 'download') {
+    firstProgress = null;
+    $('busyText').textContent = `AIモデルをダウンロードしています(初回のみ、約${megabytes}MB)`;
+    $('busyBar').value = value;
+  } else showProgress(stage === 'speakers' ? '話している人を調べています…' : '声と楽器を分けています…', value);
 });
 
 // ───────── ボタン・キー・メニュー ─────────
 
 const togglePlay = () => {
-  if (engine.playing) return engine.pause();
+  if (engine.playing) {
+    stopRecordMode();
+    return engine.pause();
+  }
   if (!tracks.length) return undefined;
   if (engine.position >= duration()) engine.position = 0;
-  return engine.play(tracks).catch((e) => toast(`再生できませんでした: ${errorText(e)}`));
+  return engine.play(tracks, mix).catch((e) => toast(`再生できませんでした: ${errorText(e)}`));
 };
-const rewind = () => { engine.seek(0, tracks); scrollTo(0); };
+const rewind = () => { finishRecording(); seek(0); scrollTo(0); };
 
 $('play').addEventListener('click', togglePlay);
 $('rewind').addEventListener('click', rewind);
 $('add').addEventListener('click', chooseAndImport);
 $('emptyAdd').addEventListener('click', chooseAndImport);
-$('export').addEventListener('click', exportAudio);
+$('export').addEventListener('click', chooseExport);
+for (const id of ['batch', 'emptyBatch']) $(id).addEventListener('click', openBatch);
 $('zoomIn').addEventListener('click', () => zoom(1.5));
 $('zoomOut').addEventListener('click', () => zoom(1 / 1.5));
 $('zoomFit').addEventListener('click', fit);
@@ -638,8 +1077,8 @@ $('toastClose').addEventListener('click', () => { $('toast').hidden = true; });
 // クリック後にスペースキーを押しても再生/停止になるよう、ボタンにフォーカスを残さない
 document.addEventListener('click', (e) => { if (e.detail > 0) e.target.closest?.('button')?.blur(); });
 document.addEventListener('keydown', (e) => {
-  if (busy || e.metaKey || e.ctrlKey || e.altKey || e.target.matches('input[type=text]')) return;
-  if (e.target.matches('button') && (e.key === ' ' || e.key === 'Enter')) return;
+  if (busy || document.querySelector('dialog[open]') || e.metaKey || e.ctrlKey || e.altKey || e.target.matches('input[type=text], input[type=number], select')) return;
+  if (e.target.matches('button, summary') && (e.key === ' ' || e.key === 'Enter')) return;
   const action = { ' ': togglePlay, Enter: rewind, s: split, Backspace: merge, Delete: merge }[e.key];
   if (!action) return;
   e.preventDefault();
@@ -648,18 +1087,26 @@ document.addEventListener('keydown', (e) => {
 
 const commands = {
   import: chooseAndImport, open: openProject, save: () => saveProject(), saveAs: () => saveProject(true),
-  export: exportAudio,
-  undo: () => (document.activeElement.matches('input[type=text]') ? document.execCommand('undo') : travel(undoStack, redoStack)),
-  redo: () => (document.activeElement.matches('input[type=text]') ? document.execCommand('redo') : travel(redoStack, undoStack)),
+  export: chooseExport, batch: openBatch,
+  undo: () => (document.activeElement.matches('input[type=text], input[type=number]') ? document.execCommand('undo') : travel(undoStack, redoStack)),
+  redo: () => (document.activeElement.matches('input[type=text], input[type=number]') ? document.execCommand('redo') : travel(redoStack, undoStack)),
 };
-api.onMenu((command) => { if (!busy) commands[command](); });
+api.onMenu((command) => {
+  if (busy || document.querySelector('dialog[open]')) return;
+  finishRecording();
+  commands[command]();
+});
 
 document.addEventListener('dragover', (e) => { e.preventDefault(); document.body.classList.add('dropping'); });
 document.addEventListener('dragleave', (e) => { if (!e.relatedTarget) document.body.classList.remove('dropping'); });
 document.addEventListener('drop', (e) => {
   e.preventDefault();
   document.body.classList.remove('dropping');
-  importFiles([...e.dataTransfer.files].map((f) => api.pathForFile(f)));
+  const paths = [...e.dataTransfer.files].map((f) => api.pathForFile(f));
+  if ($('batchDialog').open) {
+    batchFiles = [...new Set([...batchFiles, ...paths])];
+    refreshBatch();
+  } else if (!document.querySelector('dialog[open]')) importFiles(paths);
 });
 
 new ResizeObserver(drawTimeline).observe($('timeline'));

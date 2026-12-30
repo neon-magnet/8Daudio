@@ -1,13 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { angleAt, DEFAULT_MOTION, detectPhrases, removeSegment, segmentIndexAt, splitSegments } from '../src/shared/motion.js';
+import {
+  cutClips, cutSegments, DEFAULT_MOTION, detectPhrases, fadeGain, overwriteSegments, positionAt, removeSegment, segmentIndexAt,
+  simplifyPath, sourceTime, splitSegments,
+} from '../src/shared/motion.js';
 import { Limiter, makeImpulseResponse, TrackSpatializer } from '../src/shared/spatializer.js';
 import { encodeWav } from '../src/shared/wav.js';
-import { FFT, hann } from '../src/separation/fft.js';
-import { extractVocals, istft, stft } from '../src/separation/mdx.js';
-import { splitInstrumental } from '../src/separation/bands.js';
+import { FFT, hann } from '../src/shared/fft.js';
+import { extractStem, istft, stft } from '../src/separation/mdx.js';
+import { cluster, fbank } from '../src/separation/speakers.js';
+import { detectTempo } from '../src/shared/tempo.js';
 
 const SR = 44100;
+const angleAt = (s, t, track) => positionAt({ segments: [s], ...track }, t).angle;
+const near = (a, b, e = 1e-6) => assert.ok(Math.abs(a - b) <= e, `${a} ≠ ${b}`);
 const seg = (o) => ({ ...DEFAULT_MOTION, start: 0, distance: 0, ...o });
 const rms = (x, a = 0, b = x.length) => Math.sqrt(x.subarray(a, b).reduce((s, v) => s + v * v, 0) / (b - a));
 const noise = (n, amp = 0.3) => Float32Array.from({ length: n }, () => (Math.random() * 2 - 1) * amp);
@@ -98,7 +104,7 @@ test('ひと声ごとの検出', () => {
   for (const [a, b] of [[1, 2], [2.8, 3.6], [4.5, 5.5]]) x.set(noise(Math.round((b - a) * SR)), Math.round(a * SR));
   const p = detectPhrases([x], SR);
   assert.equal(p.length, 3);
-  [0.95, 2.75, 4.45].forEach((t, i) => assert.ok(Math.abs(p[i] - t) < 0.05));
+  [0.75, 2.55, 4.25].forEach((t, i) => near(p[i], t, 0.05)); // 声の 0.25 秒前
   assert.deepEqual(detectPhrases([new Float32Array(SR)], SR), []);
 });
 
@@ -141,21 +147,116 @@ test('ボーカル抽出の前後処理: 素通しモデルなら元の音に戻
   assert.equal(istft(spec, cfg, new FFT(480), hann(480))[0].length, 64 * 31);
   // 最低域3本は捨てられるので、それより高い音で確認
   const x = [sine(10000, 1500), sine(10000, 3000)];
-  const y = await extractVocals(x, async (s) => s, undefined, cfg);
+  const y = await extractStem(x, async (s) => s, undefined, cfg);
   for (let c = 0; c < 2; c++) for (let i = 0; i < 10000; i += 7) assert.ok(Math.abs(x[c][i] - y[c][i]) < 0.02, `${c} ${i} ${x[c][i]} ${y[c][i]}`);
 });
 
-test('伴奏の簡易分離: 合計は元に戻り、低音と打音が振り分けられる', () => {
-  const n = SR * 2;
-  const low = sine(n, 80), mid = sine(n, 1000);
-  const clicks = new Float32Array(n);
-  for (let k = 11025; k < n; k += 11025) for (let i = 0; i < 200; i++) clicks[k + i] = (Math.random() - 0.5) * Math.exp(-i / 40);
-  const mix = low.map((v, i) => v + mid[i] + clicks[i]);
-  const { drums, bass, other } = splitInstrumental([mix, mix], SR);
-  const corr = (a, b) => { let s = 0; for (let i = 0; i < n; i++) s += a[i] * b[i]; return s / (n * rms(a) * rms(b)); };
-  assert.ok(corr(bass[0], low) > 0.95, `bass ${corr(bass[0], low)}`);
-  assert.ok(corr(other[0], mid) > 0.95, `other ${corr(other[0], mid)}`);
-  // 混ざった状態(相関 0.1 未満)から打音だけを大きく取り出せていること
-  assert.ok(corr(mix, clicks) < 0.1 && corr(drums[0], clicks) > 0.7, `drums ${corr(mix, clicks)} ${corr(drums[0], clicks)}`);
-  for (let i = 0; i < n; i += 101) assert.ok(Math.abs(drums[1][i] + bass[1][i] + other[1][i] - mix[i]) < 1e-5);
+test('往復と手描きも、分割して動きが変わらない', () => {
+  const path = [{ t: 0, angle: 170, distance: 0 }, { t: 2, angle: -170, distance: 1 }, { t: 4, angle: 0, distance: 0.5 }];
+  for (const s of [seg({ mode: 'swing', period: 5 }), seg({ mode: 'path', path })]) {
+    const cut = splitSegments(splitSegments([s], 1.3), 2.9);
+    assert.equal(cut.length, 3);
+    for (let t = 0; t < 5; t += 0.1) near(positionAt({ segments: cut }, t).angle, angleAt(s, t));
+  }
+  near(Math.abs(angleAt(seg({ mode: 'path', path }), 1)), 180); // 真後ろをまたぐときは近いほうを通る
+});
+
+test('つなぎ方: 急に飛ばず、指定した秒数で移る', () => {
+  const track = { segments: [seg({ mode: 'fixed', angle: 90 }), seg({ mode: 'fixed', angle: -90, start: 2, glide: 1, distance: 1 })] };
+  near(positionAt(track, 2).angle, 90);
+  near(positionAt(track, 2.5).angle, 0); // 正面を通る
+  near(positionAt(track, 2.5).distance, 0.5);
+  near(positionAt(track, 3).angle, -90);
+  let last = 90;
+  for (let t = 2; t <= 3; t += 0.01) {
+    const { angle } = positionAt(track, t);
+    assert.ok(Math.abs(angle - last) < 4);
+    last = angle;
+  }
+});
+
+test('縦の回転は頭の真上と真下を通り、左右は変わらない', () => {
+  const s = seg({ mode: 'orbit', period: 8, tilt: 90 });
+  near(positionAt({ segments: [s] }, 0).elevation, 90);
+  near(positionAt({ segments: [s] }, 4).elevation, -90);
+  near(positionAt({ segments: [s] }, 2).angle, 90);
+  near(positionAt({ segments: [s] }, 2).elevation, 0);
+});
+
+test('真上の音は左右同じで、正面より 8kHz 付近が強い', () => {
+  const up = (hz, height) => render({ segments: [seg({ mode: 'fixed', angle: 90, height })] }, sine(SR, hz));
+  const [l, r] = up(8000, 90);
+  near(rms(l), rms(r), 1e-4);
+  const front = render({ segments: [seg({ mode: 'fixed', angle: 0 })] }, sine(SR, 8000))[0];
+  assert.ok(rms(l) > rms(front) * 1.5);
+  assert.ok(rms(up(8000, -90)[0]) < rms(front) * 0.7);
+});
+
+test('拍に合わせた回転は、途中を切り取っても拍とずれない', () => {
+  const tempo = { bpm: 120, beat: 0.25 };
+  const s = seg({ mode: 'orbit', beats: 8, period: 99 });
+  near(angleAt(s, 0.25, { tempo }), 0);
+  near(angleAt(s, 1.25, { tempo }), 90); // 2拍で 1/4 周
+  const clips = cutClips(null, 60, 10, 13.3);
+  near(angleAt(s, 20, { tempo, clips }), angleAt(s, 23.3, { tempo }));
+});
+
+test('切り取り: 残った音と動きの対応が保たれる', () => {
+  let clips = cutClips(null, 10, 2, 3);
+  assert.deepEqual(clips, [{ start: 0, end: 2 }, { start: 3, end: 10 }]);
+  near(sourceTime(clips, 2.5), 3.5);
+  clips = cutClips(clips, 10, 1, 4);
+  assert.deepEqual(clips, [{ start: 0, end: 1 }, { start: 5, end: 10 }]);
+  assert.deepEqual(cutClips(null, 10, 0, 10), []);
+  const before = [seg({ period: 7 }), seg({ mode: 'fixed', angle: 33, start: 6 })];
+  const after = cutSegments(before, 1, 4);
+  near(positionAt({ segments: after }, 0.5).angle, positionAt({ segments: before }, 0.5).angle);
+  near(positionAt({ segments: after }, 2).angle, positionAt({ segments: before }, 5).angle);
+  near(positionAt({ segments: after }, 3.5).angle, 33);
+  near(positionAt({ segments: cutSegments(before, 0, 6) }, 0).angle, 33);
+});
+
+test('手描きの上書き: 描いた範囲だけ変わり、点の間引きで形が崩れない', () => {
+  const points = Array.from({ length: 300 }, (_, i) => ({ t: i / 60, angle: 80 * Math.sin(i / 40), distance: 0.5 }));
+  const path = simplifyPath(points);
+  assert.ok(path.length < 60);
+  for (const p of points) near(angleAt(seg({ mode: 'path', path }), p.t), p.angle, 1.6);
+  const base = [seg({ period: 6 })];
+  const out = overwriteSegments(base, 3, 8, { mode: 'path', path });
+  assert.equal(out.length, 3);
+  near(positionAt({ segments: out }, 2).angle, angleAt(base[0], 2));
+  near(positionAt({ segments: out }, 4).angle, points[60].angle, 1.6);
+  near(positionAt({ segments: out }, 10).angle, angleAt(base[0], 10));
+  assert.equal(overwriteSegments(base, 0, Infinity, { mode: 'path', path }).length, 1);
+});
+
+test('フェード: 端で無音、間は元の音量', () => {
+  const mix = { fadeIn: 2, fadeOut: 4 };
+  assert.deepEqual([0, 1, 2, 10, 18, 20].map((t) => fadeGain(mix, 20, t)), [0, 0.5, 1, 1, 0.5, 0]);
+  assert.equal(fadeGain({ fadeIn: 0, fadeOut: 0 }, 20, 20), 1);
+});
+
+test('テンポと拍の位置を当て、拍のない音では何も返さない', () => {
+  for (const [bpm, beat] of [[128, 0.3], [93.7, 0.11]]) {
+    const x = new Float32Array(SR * 40);
+    for (let t = beat; t < 39; t += 60 / bpm) x.set(noise(3000, 0.5).map((v, i) => v * Math.exp(-i / 500)), Math.round(t * SR));
+    const found = detectTempo([x], SR);
+    near(found.bpm, bpm, 0.02);
+    near(found.beat, beat, 0.015);
+  }
+  assert.equal(detectTempo([new Float32Array(SR * 10)], SR), null);
+  assert.equal(detectTempo([sine(SR * 10, 440)], SR), null);
+});
+
+test('話している人のまとめ方: 近い声は同じ人、同じ時間に話す声は別の人', () => {
+  const v = (...x) => { const n = Math.hypot(...x); return Float64Array.from(x, (a) => a / n); };
+  const items = [[1, 0.1, 0], [0.1, 1, 0], [1, 0, 0.1], [0, 1, 0.1]].map((x, i) => ({ vector: v(...x), weight: 1, window: i >> 1 }));
+  const members = (g) => g.map((x) => x.members.sort().join()).sort();
+  assert.deepEqual(members(cluster(items)), ['0,2', '1,3']);
+  assert.deepEqual(members(cluster(items, 2)), ['0,2', '1,3']);
+  const same = [0, 0].map((window) => ({ vector: v(1, 0, 0), weight: 1, window }));
+  assert.equal(cluster(same).length, 2);
+  const { data, frames } = fbank(noise(16000));
+  assert.equal(frames, 98);
+  assert.ok(data.every(Number.isFinite));
 });

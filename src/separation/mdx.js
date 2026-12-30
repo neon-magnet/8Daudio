@@ -1,9 +1,11 @@
-// MDX-Net 形式の ONNX モデルでボーカルを抜き出す(44.1kHz ステレオ専用)。
-import { FFT, hann } from './fft.js';
+// MDX-Net 形式の ONNX モデルでボーカル・ドラム・ベースを抜き出す(44.1kHz ステレオ専用)。
+import { FFT, hann } from '../shared/fft.js';
+
+const BASE = 'https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models';
 
 export const MODEL = {
   file: 'Kim_Vocal_2.onnx',
-  url: 'https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/Kim_Vocal_2.onnx',
+  url: `${BASE}/Kim_Vocal_2.onnx`,
   sha256: 'ce74ef3b6a6024ce44211a07be9cf8bc6d87728cc852a68ab34eb8e58cde9c8b',
   bytes: 66759214,
   nFft: 7680,
@@ -11,6 +13,26 @@ export const MODEL = {
   dimT: 256,
   hop: 1024,
   compensate: 1.009,
+};
+
+export const DRUMS = {
+  file: 'kuielab_a_drums.onnx',
+  url: `${BASE}/kuielab_a_drums.onnx`,
+  sha256: '40f586b7091934dd6f5563f0cba8f14bad57ce88440da1098bf388ea716c2901',
+  bytes: 29703204,
+  nFft: 4096,
+  dimF: 2048,
+  dimT: 512,
+  hop: 1024,
+  compensate: 1.035,
+};
+
+export const BASS = {
+  ...DRUMS,
+  file: 'kuielab_a_bass.onnx',
+  url: `${BASE}/kuielab_a_bass.onnx`,
+  sha256: '0c3e77b9963185b1ea6bb46a4b8924137d9370fc1ccdefec7b1b416ef550dcaa',
+  nFft: 16384,
 };
 
 /** 中心合わせ・端は折り返しの STFT。[Lre, Lim, Rre, Rim] × dimF × dimT で返す。 */
@@ -83,8 +105,8 @@ export function istft(spec, cfg, fft, window) {
   return [trim(l), trim(r)];
 }
 
-/** infer(spec) は同じ形の Float32Array を返す非同期関数。戻り値はボーカルの [L, R]。 */
-export async function extractVocals(channels, infer, onProgress = () => {}, cfg = MODEL) {
+/** infer(spec) は同じ形の Float32Array を返す非同期関数。戻り値は抜き出した音の [L, R]。 */
+export async function extractStem(channels, infer, onProgress = () => {}, cfg = MODEL) {
   const { nFft, hop, dimT, dimF, compensate } = cfg;
   const chunk = hop * (dimT - 1);
   const trim = nFft / 2;

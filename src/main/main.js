@@ -1,20 +1,22 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, shell } from 'electron';
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { cancelSeparation, separate } from './separation.js';
+import { cancelSeparation, findSpeakers, separate } from './separation.js';
 
 const SRC = fileURLToPath(new URL('..', import.meta.url));
 const AUDIO_EXT = ['mp3', 'm4a', 'aac', 'wav', 'flac', 'ogg', 'opus', 'mp4', 'mov'];
 const PROJECT_EXT = '8daudio';
+const VENDOR = { '/vendor/mp4-muxer.mjs': '../node_modules/mp4-muxer/build/mp4-muxer.mjs' }; // 画面側で使うライブラリ
 const isMac = process.platform === 'darwin';
 
 let win = null;
 let dirty = false;
 const writable = new Set(); // 保存ダイアログで選ばれたパスにだけ書き込みを許す
+let batchFolder = null;
 
 protocol.registerSchemesAsPrivileged([
   { scheme: 'app', privileges: { standard: true, secure: true, supportFetchAPI: true } },
@@ -66,7 +68,8 @@ function buildMenu() {
         item('プロジェクトを保存', 'CmdOrCtrl+S', 'save'),
         item('別名で保存…', 'Shift+CmdOrCtrl+S', 'saveAs'),
         { type: 'separator' },
-        item('音声を書き出す…', 'CmdOrCtrl+E', 'export'),
+        item('書き出す…', 'CmdOrCtrl+E', 'export'),
+        item('複数の曲をまとめて変換…', 'Shift+CmdOrCtrl+E', 'batch'),
         { type: 'separator' },
         { role: 'close', label: 'ウインドウを閉じる' },
       ],
@@ -114,8 +117,8 @@ handle('open-project', async () => {
 });
 
 handle('choose-save', async (kind, name) => {
-  const filters = kind === 'project'
-    ? [{ name: '8D Studio プロジェクト', extensions: [PROJECT_EXT] }]
+  const filters = kind === 'project' ? [{ name: '8D Studio プロジェクト', extensions: [PROJECT_EXT] }]
+    : kind === 'video' ? [{ name: 'MP4 動画', extensions: ['mp4'] }]
     : [{ name: 'WAV(高音質)', extensions: ['wav'] }, ...(isMac ? [{ name: 'M4A(容量が小さい)', extensions: ['m4a'] }] : [])];
   const r = await dialog.showSaveDialog(win, { defaultPath: `${name}.${filters[0].extensions[0]}`, filters });
   if (r.canceled) return null;
@@ -132,8 +135,12 @@ handle('write-project', async (file, text) => {
   await writeFile(file, text);
 });
 
-handle('write-audio', async (file, wav) => {
+handle('write-video', async (file, data) => {
   assertWritable(file);
+  await writeFile(file, Buffer.from(data));
+});
+
+async function writeAudio(file, wav) {
   if (path.extname(file).toLowerCase() !== '.m4a') return writeFile(file, Buffer.from(wav));
   const dir = await mkdtemp(path.join(tmpdir(), 'eightd-'));
   try {
@@ -144,6 +151,31 @@ handle('write-audio', async (file, wav) => {
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+}
+
+handle('write-audio', (file, wav) => {
+  assertWritable(file);
+  return writeAudio(file, wav);
+});
+
+handle('choose-folder', async () => {
+  const r = await dialog.showOpenDialog(win, { properties: ['openDirectory', 'createDirectory'], buttonLabel: 'ここに保存' });
+  if (r.canceled) return null;
+  [batchFolder] = r.filePaths;
+  return batchFolder;
+});
+
+/** 選ばれたフォルダに、すでにあるファイルを上書きしない名前で保存する。 */
+handle('write-batch', async (name, ext, wav) => {
+  if (!batchFolder || path.basename(name) !== name || !['wav', 'm4a'].includes(ext)) throw new Error('保存先が正しくありません');
+  let file;
+  for (let n = 1; ; n++) {
+    file = path.join(batchFolder, `${name}${n > 1 ? ` ${n}` : ''}.${ext}`);
+    if (await access(file).then(() => false, () => true)) break;
+  }
+  await writeAudio(file, wav);
+  writable.add(file);
+  return file;
 });
 
 handle('reveal', (file) => {
@@ -158,11 +190,15 @@ handle('set-dirty', (value) => {
 
 handle('separate', (channels, fourStems) =>
   separate(channels, fourStems, (p) => win?.webContents.send('separation-progress', p)));
+handle('find-speakers', (samples, count) =>
+  findSpeakers(samples, count, (p) => win?.webContents.send('separation-progress', p)));
 handle('cancel-separation', () => cancelSeparation());
 
 app.whenReady().then(() => {
   protocol.handle('app', (request) => {
-    const file = path.normalize(path.join(SRC, decodeURIComponent(new URL(request.url).pathname)));
+    const { pathname } = new URL(request.url);
+    if (VENDOR[pathname]) return net.fetch(pathToFileURL(path.join(SRC, VENDOR[pathname])).toString());
+    const file = path.normalize(path.join(SRC, decodeURIComponent(pathname)));
     if (!file.startsWith(SRC)) return new Response('Not found', { status: 404 });
     return net.fetch(pathToFileURL(file).toString());
   });

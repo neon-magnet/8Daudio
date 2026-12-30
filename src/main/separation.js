@@ -5,33 +5,34 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { MODEL } from '../separation/mdx.js';
+import { BASS, DRUMS, MODEL } from '../separation/mdx.js';
+import { EMBEDDING } from '../separation/speakers.js';
 
 let current = null; // 実行中の AbortController
 
-async function ensureModel(signal, onProgress) {
+async function ensureModel(model, signal, onProgress) {
   const dir = path.join(app.getPath('userData'), 'models');
-  const file = path.join(dir, MODEL.file);
-  if ((await stat(file).catch(() => null))?.size === MODEL.bytes) return file;
+  const file = path.join(dir, model.file);
+  if ((await stat(file).catch(() => null))?.size === model.bytes) return file;
   await mkdir(dir, { recursive: true });
   let res;
   try {
-    res = await net.fetch(MODEL.url, { signal });
+    res = await net.fetch(model.url, { signal });
   } catch (e) {
     if (signal.aborted) throw e;
-    throw new Error('分離モデルをダウンロードできません。インターネット接続を確認してください');
+    throw new Error('AIモデルをダウンロードできません。インターネット接続を確認してください');
   }
-  if (!res.ok) throw new Error(`分離モデルをダウンロードできません (HTTP ${res.status})`);
+  if (!res.ok) throw new Error(`AIモデルをダウンロードできません (HTTP ${res.status})`);
   const parts = [];
   let got = 0;
   for await (const part of res.body) {
     parts.push(part);
     got += part.length;
-    onProgress({ stage: 'download', value: got / MODEL.bytes });
+    onProgress({ stage: 'download', value: got / model.bytes, megabytes: Math.round(model.bytes / 1e6) });
   }
   const data = Buffer.concat(parts);
-  if (createHash('sha256').update(data).digest('hex') !== MODEL.sha256) {
-    throw new Error('ダウンロードした分離モデルが壊れています。もう一度お試しください');
+  if (createHash('sha256').update(data).digest('hex') !== model.sha256) {
+    throw new Error('ダウンロードしたAIモデルが壊れています。もう一度お試しください');
   }
   await writeFile(`${file}.part`, data);
   await rename(`${file}.part`, file);
@@ -57,36 +58,47 @@ function runWorker(job, signal, onProgress) {
     worker.on('error', reject);
     worker.on('exit', (code, killedBy) => {
       signal.removeEventListener('abort', stop);
-      if (result?.stems) resolve(result.stems);
-      else reject(new Error(result?.error ?? `分離処理が途中で終了しました (${killedBy ?? code})`));
+      if (result?.done) resolve(result.done);
+      else reject(new Error(result?.error ?? `AIの処理が途中で終了しました (${killedBy ?? code})`));
     });
     worker.send(job);
   });
 }
 
-/** 分離結果を WAV として保存し、[{ kind, path }] を返す。中止したときは null。 */
-export async function separate(channels, fourStems, onProgress) {
-  if (current) throw new Error('別の分離処理が実行中です');
+/** モデルを用意して AI の処理を1つ動かす。中止したときは null。 */
+async function run(models, channels, job, onProgress, keepDir) {
+  if (current) throw new Error('別のAI処理が実行中です');
   const abort = new AbortController();
   current = abort;
   const outDir = path.join(app.getPath('userData'), 'stems', randomUUID());
+  let finished = false;
   try {
-    const modelPath = await ensureModel(abort.signal, onProgress);
+    const files = {};
+    for (const [name, model] of Object.entries(models)) files[name] = await ensureModel(model, abort.signal, onProgress);
     abort.signal.throwIfAborted();
     await mkdir(outDir, { recursive: true });
     const input = path.join(outDir, 'input.f32'); // 左ch全体 → 右ch全体
     await writeFile(input, Buffer.concat(channels.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength))));
-    const stems = await runWorker({ input, fourStems, modelPath, outDir }, abort.signal, onProgress);
+    const result = await runWorker({ ...job, input, models: files, outDir }, abort.signal, onProgress);
     await rm(input);
-    return stems;
+    finished = true;
+    return result;
   } catch (e) {
-    await rm(outDir, { recursive: true, force: true });
     if (abort.signal.aborted) return null;
     throw e;
   } finally {
     current = null;
+    if (!finished || !keepDir) await rm(outDir, { recursive: true, force: true });
   }
 }
+
+/** 44.1kHz ステレオを分け、保存した WAV の [{ kind, path }] を返す。 */
+export const separate = (channels, fourStems, onProgress) =>
+  run({ vocals: MODEL, ...(fourStems && { drums: DRUMS, bass: BASS }) }, channels, { task: 'separate' }, onProgress, true);
+
+/** 16kHz モノラルの会話から [{ start, end, speaker }] を返す。count が 0 なら人数も推定する。 */
+export const findSpeakers = (samples, count, onProgress) =>
+  run({ embedding: EMBEDDING }, [samples], { task: 'speakers', count }, onProgress, false);
 
 export const cancelSeparation = () => current?.abort();
 
