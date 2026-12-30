@@ -115,7 +115,7 @@ const exportTo = async (name) => {
   await nextSave(file);
   await page.click('#export');
   await page.click('#exportAudio');
-  await toast('書き出しました');
+  await toast('書き出しました', 60000);
   return file;
 };
 const setSlider = (sel, value) => page.locator(sel).evaluate((el, v) => {

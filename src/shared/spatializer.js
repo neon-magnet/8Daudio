@@ -31,8 +31,6 @@ export function earParams(angleDeg, separation, distance, elevation = 0) {
   };
 }
 
-const KEYS = ['gainL', 'gainR', 'delayL', 'delayR', 'shadowL', 'shadowR', 'dull', 'air'];
-
 class VirtualSource {
   constructor(sampleRate) {
     this.sampleRate = sampleRate;
@@ -47,42 +45,72 @@ class VirtualSource {
   }
 
   process(input, outL, outR, target, gain, n) {
-    const first = !this.cur;
-    if (first) this.cur = { ...target, gain };
+    if (!this.cur) this.cur = { ...target, gain };
     const c = this.cur;
-    const k = 1 - Math.exp(-n / (SMOOTH_SEC * this.sampleRate));
-    const step = {};
-    for (const key of KEYS) step[key] = ((target[key] - c[key]) * k) / n;
-    step.gain = ((gain - c.gain) * k) / n;
+    if (gain === 0 && c.gain < 1e-7) { // 消音中や、ほかの人が話している間は計算しない
+      if (!this.idle) {
+        this.buffer.fill(0);
+        this.lpL = this.lpR = this.lpDull = this.band1 = this.band2 = 0;
+        this.idle = true;
+      }
+      Object.assign(c, target);
+      c.gain = 0;
+      return;
+    }
+    this.idle = false;
+    // 1音ごとに何度も通る場所なので、値はすべて手元の変数に置く
+    const k = (1 - Math.exp(-n / (SMOOTH_SEC * this.sampleRate))) / n;
+    let { gainL, gainR, delayL, delayR, shadowL, shadowR, dull, air, gain: level } = c;
+    const dGainL = (target.gainL - gainL) * k;
+    const dGainR = (target.gainR - gainR) * k;
+    const dDelayL = (target.delayL - delayL) * k;
+    const dDelayR = (target.delayR - delayR) * k;
+    const dShadowL = (target.shadowL - shadowL) * k;
+    const dShadowR = (target.shadowR - shadowR) * k;
+    const dDull = (target.dull - dull) * k;
+    const dAir = (target.air - air) * k;
+    const dLevel = (gain - level) * k;
+    const { buffer, sampleRate, kShadow, kDull, g } = this;
+    let { pos, lpL, lpR, lpDull, band1, band2 } = this;
     const mask = DELAY_SIZE - 1;
-    const read = (delaySec) => {
-      const d = delaySec * this.sampleRate;
-      const whole = Math.floor(d);
-      const frac = d - whole;
-      const a = this.buffer[(this.pos - whole) & mask];
-      const b = this.buffer[(this.pos - whole - 1) & mask];
-      return a + (b - a) * frac;
-    };
+    const norm = 1 / (1 + g + g * g);
     for (let i = 0; i < n; i++) {
       let dry = input ? input[i] : 0;
-      const high = (dry - (1 + this.g) * this.band1 - this.band2) / (1 + this.g + this.g * this.g);
-      const band = this.g * high + this.band1;
-      const low = this.g * band + this.band2;
-      this.band1 = this.g * high + band;
-      this.band2 = this.g * band + low;
-      dry += band * c.air;
-      this.lpDull += this.kDull * (dry - this.lpDull);
-      this.buffer[this.pos] = (dry + (this.lpDull - dry) * c.dull) * c.gain;
-      const l = read(c.delayL);
-      const r = read(c.delayR);
-      this.lpL += this.kShadow * (l - this.lpL);
-      this.lpR += this.kShadow * (r - this.lpR);
-      outL[i] += (l + (this.lpL - l) * c.shadowL) * c.gainL;
-      outR[i] += (r + (this.lpR - r) * c.shadowR) * c.gainR;
-      this.pos = (this.pos + 1) & mask;
-      for (const key of KEYS) c[key] += step[key];
-      c.gain += step.gain;
+      const high = (dry - (1 + g) * band1 - band2) * norm;
+      const band = g * high + band1;
+      const low = g * band + band2;
+      band1 = g * high + band;
+      band2 = g * band + low;
+      dry += band * air;
+      lpDull += kDull * (dry - lpDull);
+      buffer[pos] = (dry + (lpDull - dry) * dull) * level;
+
+      const dl = delayL * sampleRate;
+      const il = Math.floor(dl);
+      const al = buffer[(pos - il) & mask];
+      const l = al + (buffer[(pos - il - 1) & mask] - al) * (dl - il);
+      const dr = delayR * sampleRate;
+      const ir = Math.floor(dr);
+      const ar = buffer[(pos - ir) & mask];
+      const r = ar + (buffer[(pos - ir - 1) & mask] - ar) * (dr - ir);
+      lpL += kShadow * (l - lpL);
+      lpR += kShadow * (r - lpR);
+      outL[i] += (l + (lpL - l) * shadowL) * gainL;
+      outR[i] += (r + (lpR - r) * shadowR) * gainR;
+
+      pos = (pos + 1) & mask;
+      gainL += dGainL;
+      gainR += dGainR;
+      delayL += dDelayL;
+      delayR += dDelayR;
+      shadowL += dShadowL;
+      shadowR += dShadowR;
+      dull += dDull;
+      air += dAir;
+      level += dLevel;
     }
+    Object.assign(this, { pos, lpL, lpR, lpDull, band1, band2 });
+    Object.assign(c, { gainL, gainR, delayL, delayR, shadowL, shadowR, dull, air, gain: level });
   }
 }
 

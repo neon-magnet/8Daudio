@@ -49,7 +49,7 @@ function playClips(ctx, dest, buffer, clips, startTime, t0) {
 }
 
 /** プレビューと書き出しで共通の音声経路。from 秒の位置を ctx の t0 秒に合わせて鳴らす。 */
-function buildGraph(ctx, tracks, buffers, from, t0, mix, live) {
+function buildGraph(ctx, tracks, buffers, from, t0, mix, live, audibleOnly = false) {
   const limiter = new AudioWorkletNode(ctx, 'limiter', { outputChannelCount: [2] });
   limiter.connect(ctx.destination);
   const total = Math.max(0, ...tracks.map((t) => t.offset + clipsLength(t.clips, buffers.get(t.path)?.buffer.duration ?? 0)));
@@ -70,6 +70,7 @@ function buildGraph(ctx, tracks, buffers, from, t0, mix, live) {
 
   const nodes = new Map();
   for (const track of tracks) {
+    if (audibleOnly && !isAudible(track, tracks)) continue;
     const buffer = buffers.get(track.path)?.buffer;
     if (!buffer || from >= track.offset + clipsLength(track.clips, buffer.duration)) continue;
     const startTime = t0 + track.offset - from;
@@ -169,7 +170,8 @@ export class Engine {
   async render(tracks, duration, mix) {
     const ctx = new OfflineAudioContext(2, Math.ceil((duration + TAIL) * RATE), RATE);
     await loadWorklet(ctx);
-    buildGraph(ctx, tracks, this.buffers, 0, 0, mix);
+    // 鳴らないトラックは計算しない。フェードの基準になる作品の長さは、全トラックで決める
+    buildGraph(ctx, tracks, this.buffers, 0, 0, mix, null, true);
     const out = await ctx.startRendering();
     return [out.getChannelData(0), out.getChannelData(1)];
   }
