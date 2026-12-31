@@ -32,3 +32,17 @@ registerProcessor('limiter', class extends AudioWorkletProcessor {
     return this.alive;
   }
 });
+
+// マイクの音をそのまま渡す
+registerProcessor('recorder', class extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.alive = true;
+    this.port.onmessage = () => { this.alive = false; };
+  }
+
+  process([input]) {
+    if (input[0]) this.port.postMessage(input[0].slice());
+    return this.alive;
+  }
+});

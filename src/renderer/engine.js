@@ -1,5 +1,5 @@
 import { clipsLength, fadeGain } from '../shared/motion.js';
-import { makeImpulseResponse } from '../shared/spatializer.js';
+import { Limiter, makeImpulseResponse } from '../shared/spatializer.js';
 
 export const RATE = 44100;
 const TAIL = 2.5; // 書き出し時に残響が消えるまでの余白
@@ -7,8 +7,11 @@ const JOINT = 0.008; // 切り取ったつなぎ目を重ねる長さ(プチノ�
 
 const isAudible = (track, tracks) => (tracks.some((t) => t.solo) ? track.solo : !track.mute);
 
-const configOf = (track, tracks, live) => ({
+const configOf = (track, tracks, { live, compare, hearing, plain } = {}) => ({
   live: live?.id === track.id ? live.position : null,
+  compare,
+  hearing,
+  plain,
   segments: track.segments,
   clips: track.clips,
   tempo: track.tempo,
@@ -49,7 +52,7 @@ function playClips(ctx, dest, buffer, clips, startTime, t0) {
 }
 
 /** プレビューと書き出しで共通の音声経路。from 秒の位置を ctx の t0 秒に合わせて鳴らす。 */
-function buildGraph(ctx, tracks, buffers, from, t0, mix, live, audibleOnly = false) {
+function buildGraph(ctx, tracks, buffers, from, t0, mix, options, audibleOnly = false) {
   const limiter = new AudioWorkletNode(ctx, 'limiter', { outputChannelCount: [2] });
   limiter.connect(ctx.destination);
   const total = Math.max(0, ...tracks.map((t) => t.offset + clipsLength(t.clips, buffers.get(t.path)?.buffer.duration ?? 0)));
@@ -77,7 +80,7 @@ function buildGraph(ctx, tracks, buffers, from, t0, mix, live, audibleOnly = fal
     const node = new AudioWorkletNode(ctx, 'track-spatializer', {
       numberOfOutputs: 2,
       outputChannelCount: [2, 2],
-      processorOptions: { config: configOf(track, tracks, live), startTime },
+      processorOptions: { config: configOf(track, tracks, options), startTime },
     });
     node.connect(master, 0);
     node.connect(reverb, 1);
@@ -120,6 +123,8 @@ export class Engine {
     this.graph = null;
     this.position = 0;
     this.live = null; // 手描き中の { id, position }
+    this.compare = false; // 元の音を聴いている間 true
+    this.hearing = undefined; // 聴こえ方の個人調整
   }
 
   get playing() { return this.graph !== null; }
@@ -140,7 +145,7 @@ export class Engine {
     await this.ctx.resume();
     this.graph?.dispose();
     this.t0 = this.ctx.currentTime + 0.05;
-    this.graph = buildGraph(this.ctx, tracks, this.buffers, this.position, this.t0, mix, this.live);
+    this.graph = buildGraph(this.ctx, tracks, this.buffers, this.position, this.t0, mix, this);
   }
 
   pause() {
@@ -164,15 +169,17 @@ export class Engine {
   /** 再生を止めずに設定だけ反映する。 */
   update(tracks) {
     if (!this.graph) return;
-    for (const track of tracks) this.graph.nodes.get(track.id)?.node.port.postMessage(configOf(track, tracks, this.live));
+    for (const track of tracks) this.graph.nodes.get(track.id)?.node.port.postMessage(configOf(track, tracks, this));
   }
 
-  async render(tracks, duration, mix) {
-    const ctx = new OfflineAudioContext(2, Math.ceil((duration + TAIL) * RATE), RATE);
+  /** options: { hearing 聴こえ方の個人調整, plain 位置の効果なし } */
+  async render(tracks, duration, mix, options = {}) {
+    const late = new Limiter(RATE).size; // 音割れ防止の先読みで遅れる分。最後に切り落として元の時刻に合わせる
+    const ctx = new OfflineAudioContext(2, Math.ceil((duration + TAIL) * RATE) + late, RATE);
     await loadWorklet(ctx);
     // 鳴らないトラックは計算しない。フェードの基準になる作品の長さは、全トラックで決める
-    buildGraph(ctx, tracks, this.buffers, 0, 0, mix, null, true);
+    buildGraph(ctx, tracks, this.buffers, 0, 0, mix, options, true);
     const out = await ctx.startRendering();
-    return [out.getChannelData(0), out.getChannelData(1)];
+    return [out.getChannelData(0).subarray(late), out.getChannelData(1).subarray(late)];
   }
 }

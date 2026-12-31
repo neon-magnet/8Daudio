@@ -10,6 +10,11 @@ import { FFT, hann } from '../src/shared/fft.js';
 import { extractStem, istft, stft } from '../src/separation/mdx.js';
 import { cluster, fbank } from '../src/separation/speakers.js';
 import { detectTempo } from '../src/shared/tempo.js';
+import { loudness, normalizeLoudness } from '../src/shared/loudness.js';
+import { arrange, detectSections } from '../src/shared/sections.js';
+import { SOUNDS, synthesize } from '../src/shared/ambience.js';
+import { formatLyrics, lyricAt, parseLyrics, timeLyrics } from '../src/shared/lyrics.js';
+import { clarify, levelVoices, muffledness } from '../src/separation/enhance.js';
 
 const SR = 44100;
 const angleAt = (s, t, track) => positionAt({ segments: [s], ...track }, t).angle;
@@ -270,4 +275,81 @@ test('話している人のまとめ方: 近い声は同じ人、同じ時間に
   const { data, frames } = fbank(noise(16000));
   assert.equal(frames, 98);
   assert.ok(data.every(Number.isFinite));
+});
+
+test('音量: 基準の音(997Hz、-23dBFS、両耳)は -23 LUFS になり、目標に合わせると -1dB を超えない', () => {
+  const tone = sine(SR * 5, 997, 10 ** (-23 / 20));
+  near(loudness([tone, tone], SR), -23, 0.1);
+  assert.equal(loudness([new Float32Array(SR * 2)], SR), -Infinity);
+  const spiky = sine(SR * 5, 300, 0.05).map((v, i) => (i % SR < 300 ? v * 12 : v));
+  const { audio, after } = normalizeLoudness([spiky, spiky], SR, -14);
+  near(after, -14, 0.5);
+  assert.equal(audio[0].length, spiky.length);
+  assert.ok(audio[0].every((v) => Math.abs(v) <= 0.9));
+});
+
+test('音量: 目標に合わせても音の位置(時刻)はずれない', () => {
+  const click = new Float32Array(SR * 3);
+  click.set(noise(4000, 0.2), SR);
+  const { audio: [x] } = normalizeLoudness([click, click], SR, -20);
+  const start = x.findIndex((v) => Math.abs(v) > 0.001);
+  near(start, SR, 60);
+});
+
+test('曲の展開: 静か・盛り上がり・静かを見つけ、盛り上がりを速く動かす', () => {
+  const x = Float32Array.from({ length: SR * 48 }, (_, i) => {
+    const t = i / SR;
+    const pad = 0.03 * Math.sin(2 * Math.PI * 220 * t);
+    return t < 16 || t >= 32 ? pad : pad * 4 + 0.2 * (Math.random() - 0.5);
+  });
+  const sections = detectSections([x], SR);
+  assert.deepEqual(sections.map((s) => s.level), [0, 2, 0]);
+  near(sections[1].start, 16, 1);
+  near(sections[2].start, 32, 1);
+  const [a, b] = arrange(sections, null);
+  assert.ok(b.period < a.period && b.beats === 0);
+  assert.equal(detectSections([noise(SR * 5)], SR).length, 1);
+});
+
+test('聴き比べ: 元の音に切り替えると位置の効果が消え、大きさは8Dとそろう', () => {
+  const track = { clips: null, tempo: null, segments: [seg({ mode: 'fixed', angle: 90 })], volume: 1, audible: true, separation: 1, width: 0, reverb: 0, live: null };
+  const s = new TrackSpatializer(SR, { ...track, compare: false });
+  const x = noise(SR * 6);
+  const out = [new Float32Array(x.length), new Float32Array(x.length)];
+  for (let i = 0; i + 128 <= x.length; i += 128) {
+    if (i >= SR * 3) s.config = { ...track, compare: true };
+    s.process(x.subarray(i, i + 128), x.subarray(i, i + 128), ...out.map((o) => o.subarray(i, i + 128)), new Float32Array(128), new Float32Array(128), i / SR, 128);
+  }
+  const power = (a, b) => rms(out[0], a * SR, b * SR) ** 2 + rms(out[1], a * SR, b * SR) ** 2;
+  assert.ok(rms(out[1], SR, 2 * SR) > 2 * rms(out[0], SR, 2 * SR));
+  near(rms(out[0], 4 * SR, 5 * SR), rms(out[1], 4 * SR, 5 * SR), 1e-6);
+  near(10 * Math.log10(power(4, 5) / power(1, 2)), 0, 0.5);
+});
+
+test('環境音: どれも割れず、くり返す音は最後まで鳴る', () => {
+  for (const [kind, { loop }] of Object.entries(SOUNDS)) {
+    const [l] = synthesize(kind, 11025);
+    assert.ok(l.every((v) => Math.abs(v) <= 0.61), kind);
+    if (loop) assert.ok(rms(l, 11025 * 50, 11025 * 59) > 0.005, kind);
+  }
+});
+
+test('歌詞: LRC・SRT・時刻なしを読み、書き戻しても同じになる', () => {
+  const lrc = parseLyrics('[ti:曲]\n[00:10.50][00:20.00]くり返し\n[00:12.00]次');
+  assert.deepEqual(timeLyrics(lrc, 60).map((l) => l.t), [10.5, 12, 20]);
+  assert.deepEqual(parseLyrics(formatLyrics(lrc)), lrc);
+  const srt = parseLyrics('1\n00:00:01,000 --> 00:00:02,500\nこんにちは\n\n2\n00:00:04,000 --> 00:00:05,000\nまた\n');
+  assert.equal(lyricAt(srt, 1.5).now, 'こんにちは');
+  assert.equal(lyricAt(srt, 3).now, '');
+  assert.deepEqual(timeLyrics(parseLyrics('あ\nい\nう'), 9).map((l) => l.t), [0, 3, 6]);
+});
+
+test('音質補正: 声の大きさをそろえ、こもりを減らす', () => {
+  const x = Float32Array.from({ length: SR * 8 }, (_, i) => {
+    const t = i / SR;
+    return (t % 2 < 1.5 ? 1 : 0) * (t < 4 ? 0.03 : 0.3) * (Math.sin(2 * Math.PI * 300 * t) + 0.05 * Math.sin(2 * Math.PI * 3000 * t));
+  });
+  const [y] = levelVoices([x], SR);
+  near(20 * Math.log10(rms(y, SR * 0.3, SR * 1.2) / rms(y, SR * 6.3, SR * 7.2)), 0, 2);
+  assert.ok(muffledness(clarify([x], SR), SR) < muffledness([x], SR) - 4);
 });

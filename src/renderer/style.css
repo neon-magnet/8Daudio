@@ -76,7 +76,7 @@ input[type=number], .field input { background: var(--bg); user-select: text; }
 #record i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: #ff5d55; margin-right: 7px; }
 #record[aria-pressed=true] { background: #ff5d55; border-color: #ff5d55; color: #15171c; font-weight: 600; }
 #record[aria-pressed=true] i { background: #15171c; border-radius: 1px; }
-#sync[aria-pressed=true] { background: var(--text); color: var(--bg); }
+#sync[aria-pressed=true], #compare[aria-pressed=true] { background: var(--text); color: var(--bg); }
 #inspector h2 { font-size: 12px; margin: 0; color: var(--muted); font-weight: 600; }
 #inspector label { display: grid; grid-template-columns: 76px 1fr 52px; gap: 8px; align-items: center; }
 #inspector label output { text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); font-size: 12px; }
@@ -105,5 +105,21 @@ dialog .card .choice { justify-self: stretch; }
 #batchFiles li { padding: 4px 0; border-bottom: 1px solid var(--line); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: var(--raised); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px 10px 16px; display: flex; gap: 12px; align-items: center; z-index: 11; max-width: 80vw; box-shadow: 0 6px 24px rgb(0 0 0 / .4); }
 #toastClose { border: 0; background: none; padding: 2px 6px; }
+dialog .card.big { width: 640px; }
+dialog .card { max-height: 92vh; overflow: auto; }
+dialog .note { margin: 0; color: var(--muted); font-size: 12px; }
+dialog .check { display: flex; gap: 6px; align-items: center; }
+dialog .row > .field { flex: 1; align-content: start; }
+dialog .card > button.wide { justify-self: stretch; }
+#lookPreview { width: 100%; border-radius: 6px; }
+textarea { font: 13px/1.6 ui-monospace, Menlo, "Hiragino Sans", "Noto Sans CJK JP", monospace; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px; resize: vertical; width: 100%; user-select: text; }
+#micLevel { width: 100%; height: 12px; }
+.grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.card .grid button, .card .hear button { justify-self: stretch; padding-inline: 4px; }
+#hearingRows { display: grid; gap: 14px; }
+.hear { display: grid; gap: 5px; }
+.hear b { font-size: 13px; }
+.hear .row > div { flex: 1; display: grid; gap: 4px; }
+.hear label { display: flex; gap: 5px; align-items: center; justify-content: center; font-size: 12px; }
 ::-webkit-scrollbar { width: 10px; }
 ::-webkit-scrollbar-thumb { background: #414754; border-radius: 5px; border: 2px solid var(--panel); }

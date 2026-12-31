@@ -100,6 +100,10 @@ export const separate = (channels, fourStems, onProgress) =>
 export const findSpeakers = (samples, count, onProgress) =>
   run({ embedding: EMBEDDING }, [samples], { task: 'speakers', count }, onProgress, false);
 
+/** 声の音質を補正し、保存した WAV の場所を返す。mono は雑音を調べるための 16kHz モノラル。 */
+export const enhanceVoice = (channels, mono, options, onProgress) =>
+  run({}, [...channels, mono], { task: 'enhance', length: channels[0].length, options }, onProgress, true);
+
 export const cancelSeparation = () => current?.abort();
 
 // アプリを終了しても子プロセスだけ残らないようにする

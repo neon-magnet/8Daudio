@@ -1,16 +1,14 @@
 import { clipsLength, fadeGain, isOpen, positionAt, sourceTime } from '../shared/motion.js';
 
-const LEFT = [74, 168, 255];
-const CENTER = [201, 206, 217];
-const RIGHT = [255, 154, 60];
+export const PALETTE = { left: [74, 168, 255], center: [201, 206, 217], right: [255, 154, 60] };
 const PEAK_SIZE = 256;
 
 /** 左=青、中央=灰、右=オレンジ。 */
-export function positionColor({ angle, elevation = 0 }) {
+export function positionColor({ angle, elevation = 0 }, { left, center, right } = PALETTE) {
   const x = Math.sin((angle * Math.PI) / 180) * Math.cos((elevation * Math.PI) / 180);
-  const to = x < 0 ? LEFT : RIGHT;
+  const to = x < 0 ? left : right;
   const k = Math.abs(x);
-  return `rgb(${CENTER.map((v, i) => Math.round(v + (to[i] - v) * k)).join()})`;
+  return `rgb(${center.map((v, i) => Math.round(v + (to[i] - v) * k)).join()})`;
 }
 
 export function computePeaks(buffer) {
@@ -158,7 +156,7 @@ export function drawLane(canvas, track, media, view, selectedSegment, { mix, tot
   // 切り取ったつなぎ目
   let joint = x0;
   g.fillStyle = '#ff8b85';
-  for (const c of (track.clips ?? []).slice(0, -1)) {
+  for (const c of track.ambience ? [] : (track.clips ?? []).slice(0, -1)) {
     joint += (c.end - c.start) * view.pps;
     g.fillRect(Math.round(joint), h - 10, 1, 8);
   }
@@ -176,15 +174,15 @@ export function project({ angle, elevation = 0, distance }, { cx, cy, inner, out
 }
 
 /** 上から見た部屋と頭。size は拡大率。 */
-export function drawRoom(g, { cx, cy, inner, outer }, size = 1) {
-  g.strokeStyle = '#333844';
+export function drawRoom(g, { cx, cy, inner, outer }, size = 1, { line = '#333844', head = '#3d4350' } = {}) {
+  g.strokeStyle = line;
   g.lineWidth = size;
   for (const r of [inner, (inner + outer) / 2, outer]) {
     g.beginPath();
     g.arc(cx, cy, r, 0, 7);
     g.stroke();
   }
-  g.fillStyle = '#3d4350';
+  g.fillStyle = head;
   g.beginPath();
   g.moveTo(cx - 5 * size, cy - 14 * size);
   g.lineTo(cx, cy - 22 * size);

@@ -1,16 +1,19 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, session, shell, systemPreferences } from 'electron';
 import { execFile } from 'node:child_process';
-import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { rmSync } from 'node:fs';
+import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { cancelSeparation, findSpeakers, separate } from './separation.js';
+import { cancelSeparation, enhanceVoice, findSpeakers, separate } from './separation.js';
 
 const SRC = fileURLToPath(new URL('..', import.meta.url));
-const AUDIO_EXT = ['mp3', 'm4a', 'aac', 'wav', 'flac', 'ogg', 'opus', 'mp4', 'mov'];
+const AUDIO_EXT = ['mp3', 'm4a', 'aac', 'wav', 'flac', 'ogg', 'opus', 'mp4', 'm4v', 'mov'];
+const IMAGE_EXT = ['png', 'jpg', 'jpeg', 'webp'];
+const TEXT_EXT = ['lrc', 'srt', 'vtt', 'txt'];
 const PROJECT_EXT = '8daudio';
-const VENDOR = { '/vendor/mp4-muxer.mjs': '../node_modules/mp4-muxer/build/mp4-muxer.mjs' }; // 画面側で使うライブラリ
+const VENDOR = { '/vendor/mediabunny.mjs': '../node_modules/mediabunny/dist/bundles/mediabunny.min.mjs' }; // 画面側で使うライブラリ
 const isMac = process.platform === 'darwin';
 
 let win = null;
@@ -22,7 +25,12 @@ protocol.registerSchemesAsPrivileged([
   { scheme: 'app', privileges: { standard: true, secure: true, supportFetchAPI: true } },
 ]);
 
+const userFile = (...parts) => path.join(app.getPath('userData'), ...parts);
+const autosaveFile = () => userFile('autosave.8daudio');
+let closing = false;
+
 function createWindow() {
+  closing = false;
   dirty = false;
   win = new BrowserWindow({
     width: 1280,
@@ -49,6 +57,9 @@ function createWindow() {
     if (choice === 0) e.preventDefault();
   });
   win.on('closed', () => {
+    closing = true;
+    // 自分で閉じたときは、途中の状態を残さない。異常終了のときだけ残る
+    rmSync(autosaveFile(), { force: true });
     cancelSeparation();
     win = null;
   });
@@ -178,6 +189,55 @@ handle('write-batch', async (name, ext, wav) => {
   return file;
 });
 
+// 途中の状態。書いている最中に落ちても壊れないよう、別名で書いてから入れ替える
+let autosaving = Promise.resolve();
+handle('autosave', (text) => {
+  autosaving = autosaving.then(async () => {
+    if (closing) return;
+    if (text === null) return rm(autosaveFile(), { force: true });
+    await writeFile(`${autosaveFile()}.part`, text);
+    if (!closing) await rename(`${autosaveFile()}.part`, autosaveFile());
+  }).catch(() => {});
+  return autosaving;
+});
+handle('load-autosave', async () => {
+  const text = await readFile(autosaveFile(), 'utf8').catch(() => null);
+  const file = text && JSON.parse(text).projectPath;
+  if (file && path.extname(file) === `.${PROJECT_EXT}`) writable.add(file);
+  return text;
+});
+
+const pick = (name, extensions) => async () => {
+  const r = await dialog.showOpenDialog(win, { properties: ['openFile'], filters: [{ name, extensions }] });
+  return r.canceled ? null : r.filePaths[0];
+};
+handle('choose-image', pick('画像', IMAGE_EXT));
+handle('read-image', async (file) => {
+  if (!IMAGE_EXT.includes(path.extname(file).slice(1).toLowerCase())) throw new Error('対応していない画像です');
+  return readFile(file);
+});
+handle('open-lyrics', async () => {
+  const file = await pick('歌詞・字幕', TEXT_EXT)();
+  return file && readFile(file, 'utf8');
+});
+
+/** アプリの中で作った音(環境音・録音)を保存する。 */
+handle('sound-path', async (name) => {
+  const file = userFile('sounds', `${path.basename(name)}.wav`);
+  return access(file).then(() => file, () => null);
+});
+handle('save-sound', async (folder, name, wav) => {
+  if (!['sounds', 'recordings'].includes(folder) || path.basename(name) !== name) throw new Error('保存先が正しくありません');
+  await mkdir(userFile(folder), { recursive: true });
+  const file = userFile(folder, `${name}.wav`);
+  await writeFile(file, Buffer.from(wav));
+  return file;
+});
+handle('ask-microphone', () => {
+  if (!isMac || app.commandLine.hasSwitch('use-fake-device-for-media-stream')) return true;
+  return systemPreferences.askForMediaAccess('microphone');
+});
+
 handle('reveal', (file) => {
   assertWritable(file);
   shell.showItemInFolder(file);
@@ -192,6 +252,8 @@ handle('separate', (channels, fourStems) =>
   separate(channels, fourStems, (p) => win?.webContents.send('separation-progress', p)));
 handle('find-speakers', (samples, count) =>
   findSpeakers(samples, count, (p) => win?.webContents.send('separation-progress', p)));
+handle('enhance', (channels, mono, options) =>
+  enhanceVoice(channels, mono, options, (p) => win?.webContents.send('separation-progress', p)));
 handle('cancel-separation', () => cancelSeparation());
 
 app.whenReady().then(() => {
@@ -202,6 +264,9 @@ app.whenReady().then(() => {
     if (!file.startsWith(SRC)) return new Response('Not found', { status: 404 });
     return net.fetch(pathToFileURL(file).toString());
   });
+  const allowed = (permission) => permission === 'media'; // マイクだけ許可する
+  session.defaultSession.setPermissionRequestHandler((_wc, permission, done) => done(allowed(permission)));
+  session.defaultSession.setPermissionCheckHandler((_wc, permission) => allowed(permission));
   buildMenu();
   createWindow();
   app.on('activate', () => { if (!win) createWindow(); });

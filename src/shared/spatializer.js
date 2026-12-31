@@ -6,8 +6,11 @@ const SPEED_OF_SOUND = 343;
 const DELAY_SIZE = 256; // 192kHz でも最大時間差(約0.66ms)が収まる
 const SMOOTH_SEC = 0.05; // 位置が切り替わったときのノイズ防止
 
+/** 聴こえ方の個人差。head=頭の大きさの倍率、rear=後ろのこもりの倍率、band=上下を感じる帯域(Hz)。 */
+export const DEFAULT_HEARING = Object.freeze({ head: 1, rear: 1, band: 8000 });
+
 /** 1つの音源位置から左右の耳それぞれの係数を求める。 */
-export function earParams(angleDeg, separation, distance, elevation = 0) {
+export function earParams(angleDeg, separation, distance, elevation = 0, hearing = DEFAULT_HEARING) {
   const rad = (angleDeg * Math.PI) / 180;
   const flat = Math.cos((elevation * Math.PI) / 180);
   const x = Math.sin(rad) * flat;
@@ -16,8 +19,8 @@ export function earParams(angleDeg, separation, distance, elevation = 0) {
   const pan = ((Math.max(-1, Math.min(1, x * separation)) + 1) * Math.PI) / 4;
   const near = 1 - 0.6 * distance;
   const lateral = Math.asin(Math.min(1, Math.abs(x)));
-  const itd = (HEAD_RADIUS / SPEED_OF_SOUND) * (lateral + Math.sin(lateral));
-  const rear = 0.55 * Math.max(0, -y);
+  const itd = ((HEAD_RADIUS * hearing.head) / SPEED_OF_SOUND) * (lateral + Math.sin(lateral));
+  const rear = 0.55 * hearing.rear * Math.max(0, -y);
   return {
     gainL: Math.cos(pan) * near,
     gainR: Math.sin(pan) * near,
@@ -26,7 +29,7 @@ export function earParams(angleDeg, separation, distance, elevation = 0) {
     shadowL: 0.8 * Math.max(0, x),
     shadowR: 0.8 * Math.max(0, -x),
     dull: Math.min(0.9, rear + 0.35 * distance + 0.3 * Math.max(0, -z)),
-    // 8kHz 付近が強いと上から、弱いと下から聞こえやすい(方向決定帯域)
+    // 8kHz 付近(個人差あり)が強いと上から、弱いと下から聞こえやすい(方向決定帯域)
     air: z > 0 ? 1.2 * z : 0.7 * z,
   };
 }
@@ -38,10 +41,16 @@ class VirtualSource {
     this.pos = 0;
     this.cur = null;
     this.lpL = this.lpR = this.lpDull = 0;
-    this.band1 = this.band2 = 0; // 8kHz の帯域フィルタ
-    this.g = Math.tan((Math.PI * Math.min(8000, sampleRate * 0.4)) / sampleRate);
+    this.band1 = this.band2 = 0; // 上下を感じさせる帯域フィルタ
+    this.setBand(DEFAULT_HEARING.band);
     this.kShadow = 1 - Math.exp((-2 * Math.PI * 1400) / sampleRate);
     this.kDull = 1 - Math.exp((-2 * Math.PI * 3500) / sampleRate);
+  }
+
+  setBand(hz) {
+    if (this.hz === hz) return;
+    this.hz = hz;
+    this.g = Math.tan((Math.PI * Math.min(hz, this.sampleRate * 0.4)) / this.sampleRate);
   }
 
   process(input, outL, outR, target, gain, n) {
@@ -119,11 +128,15 @@ export class TrackSpatializer {
   constructor(sampleRate, config) {
     this.sources = [new VirtualSource(sampleRate), new VirtualSource(sampleRate)];
     this.config = config;
+    this.plain = config.plain || config.compare ? 1 : 0; // 0=立体音響 1=元の音
+    this.plainGain = null;
+    this.wet = this.dry = 0; // 聴き比べで音量をそろえるための、最近の強さ
+    this.memory = sampleRate * 1.5;
   }
 
   /** t はトラック先頭からの秒数。dry は左右2ch、send はリバーブへ送る2ch(加算ではなく上書き)。 */
   process(inL, inR, dryL, dryR, sendL, sendR, t, n) {
-    const { volume, audible, separation, width, reverb, live } = this.config;
+    const { volume, audible, separation, width, reverb, live, plain, compare, hearing = DEFAULT_HEARING } = this.config;
     const position = positionAt(this.config, t);
     const seg = position.segment;
     const { angle, distance, elevation } = live ? { ...position, ...live } : position; // live は手描き中の位置
@@ -134,14 +147,54 @@ export class TrackSpatializer {
     const spread = (width / 2) * (1 - separation * side);
     dryL.fill(0);
     dryR.fill(0);
-    this.sources[0].process(inL, dryL, dryR, earParams(angle - spread, separation, distance, elevation), gain, n);
-    this.sources[1].process(inR, dryL, dryR, earParams(angle + spread, separation, distance, elevation), gain, n);
-    const send = reverb * (0.5 + 0.5 * distance);
+    if (plain) { // 位置の効果なしで書き出すとき
+      this.addPlain(inL, inR, dryL, dryR, gain * Math.SQRT2, 1, n);
+      sendL.fill(0);
+      sendR.fill(0);
+      return;
+    }
+    for (const source of this.sources) source.setBand(hearing.band);
+    this.sources[0].process(inL, dryL, dryR, earParams(angle - spread, separation, distance, elevation, hearing), gain, n);
+    this.sources[1].process(inR, dryL, dryR, earParams(angle + spread, separation, distance, elevation, hearing), gain, n);
+    if (compare !== undefined) this.compareWithPlain(inL, inR, dryL, dryR, gain * Math.SQRT2, compare ? 1 : 0, n);
+    const send = reverb * (0.5 + 0.5 * distance) * (1 - this.plain);
     const cross = 1 - separation; // 分離100%のときは響きも反対側へ漏らさない
     for (let i = 0; i < n; i++) {
       sendL[i] = (dryL[i] + dryR[i] * cross) * send;
       sendR[i] = (dryR[i] + dryL[i] * cross) * send;
     }
+  }
+
+  /** 元の音を、いまの音に weight の割合で混ぜる。 */
+  addPlain(inL, inR, outL, outR, gain, weight, n) {
+    this.plainGain ??= gain;
+    const step = ((gain - this.plainGain) * (1 - Math.exp(-n / (SMOOTH_SEC * 0.2 * this.sources[0].sampleRate)))) / n;
+    const from = this.plain;
+    for (let i = 0; i < n; i++) {
+      const w = from + ((weight - from) * i) / n;
+      const g = this.plainGain * w;
+      outL[i] = outL[i] * (1 - w) + (inL ? inL[i] : 0) * g;
+      outR[i] = outR[i] * (1 - w) + (inR ? inR[i] : 0) * g;
+      this.plainGain += step;
+    }
+    this.plain = weight;
+  }
+
+  /** 8D と元の音を、同じ大きさに聞こえるようにして切り替える。大きいほうが良く聞こえてしまうのを防ぐ。 */
+  compareWithPlain(inL, inR, outL, outR, gain, target, n) {
+    let [wet, dry] = [0, 0];
+    for (let i = 0; i < n; i++) {
+      wet += outL[i] * outL[i] + outR[i] * outR[i];
+      if (inL) dry += (inL[i] * inL[i] + inR[i] * inR[i]) * gain * gain;
+    }
+    if (dry > 1e-6 * n) {
+      const k = 1 - Math.exp(-n / this.memory);
+      this.wet += k * (wet - this.wet);
+      this.dry += k * (dry - this.dry);
+    }
+    const match = this.dry > 0 ? Math.max(0.25, Math.min(2, Math.sqrt(this.wet / this.dry))) : 1;
+    const next = this.plain + Math.max(-0.12, Math.min(0.12, target - this.plain)); // 約25ミリ秒で切り替える
+    if (next || this.plain) this.addPlain(inL, inR, outL, outR, gain * match, next, n);
   }
 }
 

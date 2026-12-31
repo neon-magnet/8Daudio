@@ -12,6 +12,7 @@
   <button id="rewind" title="先頭に戻る(Return)" aria-label="先頭に戻る">⏮&#xFE0E;</button>
   <output id="time">0:00.0 / 0:00.0</output>
   <div class="spacer"></div>
+  <button id="compare" aria-pressed="false" title="音量をそろえて、8Dにする前の音に切り替えます(B)">元の音</button>
   <button id="alternate" title="トラックを順番に左・右へ固定します">左右に分ける</button>
   <div class="zoom" role="group" aria-label="表示倍率">
     <button id="zoomOut" aria-label="縮小">−</button>
@@ -19,7 +20,8 @@
     <button id="zoomIn" aria-label="拡大">+</button>
   </div>
   <button id="add">音声を追加</button>
-  <button id="batch">まとめて変換</button>
+  <button id="mic">録音</button>
+  <button id="ambience">環境音</button>
   <button id="export" class="primary">書き出す</button>
 </header>
 
@@ -44,6 +46,7 @@
         <button id="record" class="wide" title="再生しながら、図の点をドラッグした通りに音を動かします"><i></i><span>動きを手描きで記録</span></button>
         <p id="recordHint" class="note" hidden>図の点をドラッグしている間の動きが記録されます。離すと元の動きに戻ります。</p>
         <div class="row"><select id="preset" aria-label="プリセット"></select><button id="applyPreset">適用</button></div>
+        <button id="arrange" class="wide" title="静かなところはゆっくり、盛り上がるところは大きく速く動かします">曲の展開に合わせて自動で動かす</button>
         <div class="row"><button id="savePreset">今の設定を保存</button><button id="deletePreset">保存した設定を削除</button></div>
       </section>
       <section>
@@ -104,6 +107,14 @@
         <button id="sep2" class="wide">ボーカルと伴奏に分ける</button>
         <button id="sep4" class="wide">声・ドラム・ベース・その他に分ける</button>
       </details>
+      <details id="voiceBox">
+        <summary>声の音質補正</summary>
+        <label><span>雑音除去</span><input type="range" data-voice="denoise" min="0" max="1" step="0.05" value="0.85"><output>85%</output></label>
+        <label class="check"><input type="checkbox" id="voiceLevel" checked> 声の大きさをそろえる</label>
+        <label class="check"><input type="checkbox" id="voiceClarity" checked> こもりを直す</label>
+        <div class="row"><button id="enhance">補正する</button><button id="unenhance">補正前に戻す</button></div>
+        <p class="note">話し声向けです。曲に使うと、楽器まで雑音として消えることがあります。</p>
+      </details>
       <details open>
         <summary>トラック全体</summary>
         <label><span>左右の分離</span><input type="range" data-track="separation" min="0" max="1" step="0.01"><output></output></label>
@@ -116,6 +127,10 @@
         <label><span>始まり</span><input type="range" data-mix="fadeIn" min="0" max="15" step="0.5"><output></output></label>
         <label><span>終わり</span><input type="range" data-mix="fadeOut" min="0" max="15" step="0.5"><output></output></label>
       </details>
+      <details open>
+        <summary>聴こえ方</summary>
+        <button id="hearing" class="wide">自分の耳に合わせて調整…</button>
+      </details>
     </div>
     <p id="hint">トラックを選ぶと、ここで位置と動きを編集できます。</p>
   </aside>
@@ -123,10 +138,51 @@
 
 <dialog id="exportDialog"><form method="dialog" class="card">
   <h2>書き出す</h2>
-  <button value="audio" id="exportAudio" class="choice"><b>音声</b>WAV または M4A</button>
+  <div class="row"><button value="audio" id="exportAudio" class="choice"><b>音声</b>WAV または M4A</button><button value="stems" id="exportStems" class="choice"><b>トラックごと</b>別々の WAV ファイル</button></div>
+  <label class="field">音量<select id="exportLoudness"><option value="">そのまま</option><option value="-14">YouTube・Spotify 向け(-14 LUFS)</option><option value="-16">Apple Music・ポッドキャスト向け(-16 LUFS)</option></select></label>
+  <label class="field">「トラックごと」の中身<select id="stemEffect"><option value="8d">8Dの効果あり</option><option value="plain">効果なし(分けた音のまま)</option></select></label>
+  <label class="check" id="useHearingRow"><input type="checkbox" id="useHearing" checked> 自分の耳に合わせた設定で書き出す(人に聴いてもらうときは外す)</label>
   <label class="field">動画に表示する曲名<input type="text" id="videoTitle" maxlength="80"></label>
   <div class="row"><button value="wide" id="exportWide" class="choice"><b>動画 16:9</b>YouTube など</button><button value="square" class="choice"><b>動画 1:1</b>正方形</button><button value="tall" class="choice"><b>動画 9:16</b>縦長</button></div>
+  <button type="button" id="openLook" class="wide">動画の見た目と歌詞…</button>
+  <button value="swap" id="exportSwap" class="choice"><b>元の動画の音を8Dに差し替える</b><span></span></button>
+  <div class="row"><button value="batch" id="batch">ほかの曲をまとめて変換…</button><button value="">キャンセル</button></div>
+</form></dialog>
+<dialog id="lookDialog"><form method="dialog" class="card big">
+  <h2>動画の見た目と歌詞</h2>
+  <canvas id="lookPreview" width="960" height="540"></canvas>
+  <div class="row"><label class="field">色<select id="lookTheme"></select></label><div class="field">背景画像<div class="row"><button type="button" id="lookImage">選ぶ…</button><button type="button" id="lookImageClear">なし</button></div></div></div>
+  <div class="field">歌詞・字幕<textarea id="lyrics" rows="5" spellcheck="false" placeholder="1行に1つずつ書きます。時刻がない行は、均等に並びます。&#10;[00:12.50] 時刻を付けた行"></textarea></div>
+  <div class="row"><button type="button" id="lyricsOpen">ファイルから読み込む…</button><button type="button" id="lyricsTap">再生しながら時刻を付ける</button></div>
+  <p class="note" id="lyricsHint">LRC・SRT・VTT・テキストを読み込めます。</p>
+  <button value="ok" class="primary">完了</button>
+</form></dialog>
+<dialog id="micDialog"><form method="dialog" class="card">
+  <h2>マイクで録音</h2>
+  <label class="field">マイク<select id="micDevice"><option value="">自動</option></select></label>
+  <label class="check"><input type="checkbox" id="micPlay" checked> ほかのトラックを鳴らしながら録る(ヘッドホンを使ってください)</label>
+  <meter id="micLevel" min="0" max="1" value="0"></meter>
+  <p id="micTime" class="note">再生位置から録音します</p>
+  <div class="row"><button value="">閉じる</button><button type="button" id="micStart" class="primary">録音を始める</button></div>
+</form></dialog>
+<dialog id="ambienceDialog"><form method="dialog" class="card">
+  <h2>環境音と効果音</h2>
+  <p class="note">曲の長さに合わせて鳴り続けます。</p>
+  <div class="grid" id="ambienceLoop"></div>
+  <p class="note">再生位置に1回だけ入ります。</p>
+  <div class="grid" id="ambienceOnce"></div>
   <button value="">キャンセル</button>
+</form></dialog>
+<dialog id="hearingDialog"><form method="dialog" class="card">
+  <h2>自分の耳に合わせて調整</h2>
+  <p class="note">ヘッドホンをつけて聴き比べ、一番はっきり感じるものを選んでください。</p>
+  <div id="hearingRows"></div>
+  <div class="row"><button value="reset">標準に戻す</button><button value="save" class="primary">この設定を使う</button></div>
+</form></dialog>
+<dialog id="restoreDialog"><form method="dialog" class="card">
+  <h2>前回の続きがあります</h2>
+  <p>前回はアプリが途中で終了しました。保存していなかった編集を元に戻せます。</p>
+  <div class="row"><button value="discard">破棄する</button><button value="restore" class="primary" autofocus>続きから開く</button></div>
 </form></dialog>
 <dialog id="batchDialog"><form method="dialog" class="card">
   <h2>まとめて変換</h2>
@@ -134,6 +190,7 @@
   <button type="button" id="batchAdd">曲を選ぶ…</button>
   <label class="field">動き<select id="batchPreset"></select></label>
   <label class="field">形式<select id="batchFormat"><option value="wav">WAV(高音質)</option><option value="m4a">M4A(容量が小さい)</option></select></label>
+  <label class="field">音量<select id="batchLoudness"><option value="">そのまま</option><option value="-14">YouTube・Spotify 向け(-14 LUFS)</option><option value="-16">Apple Music・ポッドキャスト向け(-16 LUFS)</option></select></label>
   <div class="row"><button value="">キャンセル</button><button value="start" id="batchStart" class="primary">保存先を選んで変換</button></div>
 </form></dialog>
 <dialog id="presetDialog"><form method="dialog" class="card">

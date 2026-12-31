@@ -1,7 +1,7 @@
 {
   "name": "eightd-studio",
   "productName": "8D Studio",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "音声ごとに左右の位置と動きを編集できる8Dオーディオ作成アプリ",
   "author": "neon-magnet",
   "private": true,
@@ -16,7 +16,11 @@
   "build": {
     "appId": "io.github.neon-magnet.eightd-studio",
     "files": [
-      "src/**/*"
+      "src/**/*",
+      "!node_modules/mediabunny/src/**",
+      "!node_modules/mediabunny/dist/modules/**",
+      "!node_modules/mediabunny/dist/*.d.ts",
+      "!node_modules/mediabunny/dist/bundles/{mediabunny.mjs,*.cjs,*.js}"
     ],
     "asarUnpack": [
       "node_modules/onnxruntime-node/**"
@@ -28,6 +32,9 @@
       ],
       "identity": "-",
       "hardenedRuntime": false,
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "マイクで録音した声をトラックに追加するために使います。"
+      },
       "files": [
         "!node_modules/onnxruntime-node/bin/napi-v6/{linux,win32}/**"
       ],
@@ -35,7 +42,7 @@
     }
   },
   "dependencies": {
-    "mp4-muxer": "^5.2.2",
+    "mediabunny": "^1.66.8",
     "onnxruntime-node": "^1.22.0"
   },
   "devDependencies": {

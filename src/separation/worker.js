@@ -4,6 +4,7 @@ import path from 'node:path';
 import ort from 'onnxruntime-node';
 import { encodeWav } from '../shared/wav.js';
 import { BASS, DRUMS, extractStem, MODEL } from './mdx.js';
+import { DENOISE_FILE, enhance } from './enhance.js';
 import { diarize, SEGMENTATION_FILE } from './speakers.js';
 
 const RATE = 44100;
@@ -64,15 +65,33 @@ async function speakers(samples, { models, count }) {
   return diarize(samples, infer, { count, onProgress: progress('speakers') });
 }
 
+async function improve(samples, { length, options, outDir }) {
+  const channels = [samples.subarray(0, length), samples.subarray(length, 2 * length)];
+  const mono = samples.subarray(2 * length);
+  const session = await open(await readFile(new URL(`models/${DENOISE_FILE}`, import.meta.url)));
+  const zeros = (dims) => new ort.Tensor('float32', new Float32Array(dims.reduce((a, b) => a * b)), dims);
+  let memory = { conv_cache: zeros([2, 1, 16, 16, 33]), tra_cache: zeros([2, 3, 1, 1, 16]), inter_cache: zeros([2, 1, 33, 16]) };
+  const step = async (spec) => {
+    const out = await session.run({ mix: new ort.Tensor('float32', spec, [1, 257, 1, 2]), ...memory });
+    memory = { conv_cache: out.conv_cache_out, tra_cache: out.tra_cache_out, inter_cache: out.inter_cache_out };
+    return out.enh.data;
+  };
+  const file = path.join(outDir, 'voice.wav');
+  await writeFile(file, Buffer.from(encodeWav(await enhance(channels, RATE, mono, step, options, progress('enhance')), RATE, 24)));
+  return file;
+}
+
 process.once('message', async (job) => {
   try {
     const bytes = await readFile(job.input);
     const samples = new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
     const half = samples.length / 2;
-    process.send({
-      done: job.task === 'speakers'
-        ? await speakers(samples, job) : await separate([samples.subarray(0, half), samples.subarray(half)], job),
-    });
+    const tasks = {
+      speakers: () => speakers(samples, job),
+      enhance: () => improve(samples, job),
+      separate: () => separate([samples.subarray(0, half), samples.subarray(half)], job),
+    };
+    process.send({ done: await tasks[job.task]() });
   } catch (e) {
     process.send({ error: e.message });
   }
